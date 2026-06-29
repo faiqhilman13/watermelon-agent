@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import json
+from typing import Any, Protocol
+
+import httpx
+
+from .config import Settings
+
+
+def _extract_json_object(text: str) -> str:
+    """Return the first balanced top-level {...} object found in text.
+
+    Reasoning models sometimes wrap the JSON in prose or a thinking preamble;
+    this pulls out the object while respecting braces inside strings.
+    """
+    start = text.find("{")
+    if start == -1:
+        raise json.JSONDecodeError("no JSON object found", text, 0)
+    depth = 0
+    in_string = False
+    escape = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    raise json.JSONDecodeError("unbalanced JSON object", text, start)
+
+
+def _parse_json_block(text: str) -> dict[str, Any]:
+    """Parse a JSON object from model output, tolerating ```json fences and prose."""
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("```", 2)[1]
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:]
+        cleaned = cleaned.strip().rstrip("`").strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        return json.loads(_extract_json_object(cleaned))
+
+
+class LLMProvider(Protocol):
+    def complete_json(self, prompt: str, *, system: str) -> dict[str, Any]: ...
+
+
+class HeuristicProvider:
+    """No-network provider. Capability synthesis uses HeuristicSynthesizer instead
+    of calling this, so it only needs to satisfy the protocol."""
+
+    def complete_json(self, prompt: str, *, system: str) -> dict[str, Any]:
+        raise RuntimeError(
+            "HeuristicProvider cannot complete LLM calls. Set LLM_PROVIDER=openrouter|openai|"
+            "anthropic with an API key to use LLM-driven synthesis."
+        )
+
+
+class OpenAICompatibleProvider:
+    """Chat-completions provider for any OpenAI-compatible endpoint (OpenAI, OpenRouter)."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gpt-4.1-mini",
+        *,
+        base_url: str = "https://api.openai.com/v1/chat/completions",
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.base_url = base_url
+        self.extra_headers = extra_headers or {}
+
+    def complete_json(self, prompt: str, *, system: str) -> dict[str, Any]:
+        response = httpx.post(
+            self.base_url,
+            headers={"Authorization": f"Bearer {self.api_key}", **self.extra_headers},
+            json={
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0,
+            },
+            timeout=120,
+        )
+        response.raise_for_status()
+        content = response.json()["choices"][0]["message"]["content"]
+        return _parse_json_block(content)
+
+
+class OpenRouterProvider(OpenAICompatibleProvider):
+    """OpenRouter (https://openrouter.ai) -- OpenAI-compatible chat completions."""
+
+    def __init__(self, api_key: str, model: str = "deepseek/deepseek-v4-flash") -> None:
+        super().__init__(
+            api_key,
+            model,
+            base_url="https://openrouter.ai/api/v1/chat/completions",
+            extra_headers={
+                "HTTP-Referer": "https://github.com/watermelon-notion-agent",
+                "X-Title": "Watermelon Notion Agent",
+            },
+        )
+
+
+class AnthropicCompatibleProvider:
+    def __init__(self, api_key: str, model: str = "claude-3-5-haiku-latest") -> None:
+        self.api_key = api_key
+        self.model = model
+
+    def complete_json(self, prompt: str, *, system: str) -> dict[str, Any]:
+        response = httpx.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": self.api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": self.model,
+                "max_tokens": 1500,
+                "temperature": 0,
+                "system": system,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=120,
+        )
+        response.raise_for_status()
+        content = response.json()["content"][0]["text"]
+        return _parse_json_block(content)
+
+
+def build_llm_provider(settings: Settings) -> LLMProvider:
+    provider = settings.llm_provider.lower()
+    if provider in {"heuristic", "none", "local"}:
+        return HeuristicProvider()
+    if provider == "openrouter":
+        if not settings.openrouter_api_key:
+            raise RuntimeError("LLM_PROVIDER=openrouter requires OPENROUTER_API_KEY")
+        return OpenRouterProvider(
+            settings.openrouter_api_key, settings.llm_model or "deepseek/deepseek-v4-flash"
+        )
+    if provider == "openai":
+        if not settings.openai_api_key:
+            raise RuntimeError("LLM_PROVIDER=openai requires OPENAI_API_KEY")
+        return OpenAICompatibleProvider(settings.openai_api_key, settings.llm_model or "gpt-4.1-mini")
+    if provider == "anthropic":
+        if not settings.anthropic_api_key:
+            raise RuntimeError("LLM_PROVIDER=anthropic requires ANTHROPIC_API_KEY")
+        return AnthropicCompatibleProvider(
+            settings.anthropic_api_key, settings.llm_model or "claude-3-5-haiku-latest"
+        )
+    raise RuntimeError(f"Unsupported LLM_PROVIDER: {settings.llm_provider}")

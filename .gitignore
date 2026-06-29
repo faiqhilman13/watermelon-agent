@@ -1,0 +1,13 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc
+*.egg-info/
+data/*.sqlite3
+data/*.sqlite3-*
+reports/[0-9a-f]*.json
+reports/[0-9a-f]*.md
+!reports/.gitkeep
+!data/.gitkeep
