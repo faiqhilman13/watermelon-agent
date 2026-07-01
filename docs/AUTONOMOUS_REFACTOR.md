@@ -78,7 +78,10 @@ NotionAgent.run(instruction)
 - [x] Slice 7 — rewrote `test_agent.py`; added create_skill + reuse tests (scripted FunctionModel); suite green
 - [x] Slice 8 — README/ARCHITECTURE updated; offline end-to-end smoke; final green; ruff clean
 
-## STATUS: COMPLETE (offline). Live DeepSeek path wired but not yet run against real Notion.
+## STATUS: COMPLETE + LIVE-VERIFIED + COMMITTED.
+Offline green (19 pass/1 skip, ruff clean), live-verified against DeepSeek (OpenRouter→deepseek-v4-flash)
++ real Notion, committed & pushed to `origin/autonomous-agent-refactor` (8cbafa1). Parallel-tool-call race
+fixed via `Agent.parallel_tool_call_execution_mode("sequential")` around the run.
 
 ## Progress Log
 - 2026-07-01: Slice 0 done. Env verified, plan written.
@@ -88,6 +91,9 @@ NotionAgent.run(instruction)
 - 2026-07-01: `build_agent_model` also supports OpenRouter→DeepSeek + OpenAI (user's live `.env` uses
   OpenRouter→deepseek-v4-flash, so the loop is driven, not offline-fallback).
 - 2026-07-01: Slice 8 done. Offline end-to-end verified (chat/create/triage/stale all succeed). README +
-  ARCHITECTURE updated. **Remaining to fully close: a live run against DeepSeek + real Notion sandbox** (needs
-  user go-ahead — it creates real pages + spends tokens). Parallel-tool-call safety with a real model is a known
-  follow-up (shared op_ctx assumes sequential tool calls; FunctionModel tests are sequential).
+  ARCHITECTURE updated.
+- 2026-07-01: LIVE verified via OpenRouter→deepseek-v4-flash + real Notion: create (1 call), triage +
+  create_skill (authored `weekly_triage_report`, 7 ops, real report page), reuse (`skill__weekly_triage_report`,
+  no synthesis). First live triage exposed a parallel-tool-call race (double `load_sandbox`, scrambled step
+  indices) → FIXED by wrapping run_sync in `Agent.parallel_tool_call_execution_mode("sequential")`; re-verified
+  clean. Committed + pushed → `origin/autonomous-agent-refactor` (8cbafa1). demo-video.mp4 left untracked.
