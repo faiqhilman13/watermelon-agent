@@ -11,6 +11,26 @@ def make_agent(memory, fake_notion, tmp_path: Path) -> NotionAgent:
     return NotionAgent(memory=memory, notion=fake_notion, reports_dir=tmp_path)
 
 
+class _ChatLLM:
+    """Fake LLM that classifies anything as generic and answers chat with a fixed reply."""
+
+    def __init__(self, reply: str = "Hey! I'm doing well, thanks for asking.") -> None:
+        self.reply = reply
+        self.chat_calls: list[str] = []
+
+    def complete_json(self, prompt: str, *, system: str):
+        return {"goal_type": "generic", "confidence": 0.15, "fields": {}, "rationale": "small talk"}
+
+    def complete_chat(self, message: str, *, system: str) -> str:
+        self.chat_calls.append(message)
+        return self.reply
+
+
+class _FailingChatLLM(_ChatLLM):
+    def complete_chat(self, message: str, *, system: str) -> str:
+        raise RuntimeError("network down")
+
+
 def test_create_task_run_learns_schema_and_synthesizes(memory, fake_notion, tmp_path: Path) -> None:
     agent = make_agent(memory, fake_notion, tmp_path)
 
@@ -74,6 +94,47 @@ def test_stale_bulk_update_records_partial_failure(memory, fake_notion, tmp_path
     assert not report.success
     assert report.steps[-1].status == "failed"
     assert "Partial bulk update failure" in (report.steps[-1].error or "")
+
+
+def test_generic_instruction_gets_conversational_reply_from_llm(
+    memory, fake_notion, tmp_path: Path
+) -> None:
+    llm = _ChatLLM()
+    agent = NotionAgent(memory=memory, notion=fake_notion, reports_dir=tmp_path, planner_llm=llm)
+
+    report = agent.run("Hi")
+
+    assert report.success
+    assert report.goal_type == GoalType.GENERIC
+    assert llm.chat_calls == ["Hi"]
+    assert report.steps[-1].output["reply"] == llm.reply
+
+
+def test_generic_instruction_without_llm_falls_back_to_canned_message(
+    memory, fake_notion, tmp_path: Path
+) -> None:
+    agent = make_agent(memory, fake_notion, tmp_path)
+
+    report = agent.run("Hi")
+
+    assert report.success
+    assert report.goal_type == GoalType.GENERIC
+    assert "reply" not in report.steps[-1].output
+    assert "I don't have a workflow for that yet" in report.steps[-1].output["summary"]
+
+
+def test_generic_instruction_falls_back_when_chat_call_fails(
+    memory, fake_notion, tmp_path: Path
+) -> None:
+    agent = NotionAgent(
+        memory=memory, notion=fake_notion, reports_dir=tmp_path, planner_llm=_FailingChatLLM()
+    )
+
+    report = agent.run("Hi")
+
+    assert report.success
+    assert "reply" not in report.steps[-1].output
+    assert "I don't have a workflow for that yet" in report.steps[-1].output["summary"]
 
 
 def test_stale_bulk_update_rolls_back_successful_updates_on_partial_failure(

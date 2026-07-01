@@ -58,6 +58,15 @@ def _parse_json_block(text: str) -> dict[str, Any]:
 class LLMProvider(Protocol):
     def complete_json(self, prompt: str, *, system: str) -> dict[str, Any]: ...
 
+    def complete_chat(self, message: str, *, system: str) -> str: ...
+
+
+# Planning and synthesis call `complete_json` at temperature 0 -- those outputs feed
+# directly into recipe execution and must be reproducible. Conversational replies use
+# this higher temperature instead, since they're meant to read like a real chat, not a
+# deterministic classifier.
+_CHAT_TEMPERATURE = 0.7
+
 
 class HeuristicProvider:
     """No-network provider. Capability synthesis uses HeuristicSynthesizer instead
@@ -67,6 +76,12 @@ class HeuristicProvider:
         raise RuntimeError(
             "HeuristicProvider cannot complete LLM calls. Set LLM_PROVIDER=openrouter|openai|"
             "anthropic with an API key to use LLM-driven synthesis."
+        )
+
+    def complete_chat(self, message: str, *, system: str) -> str:
+        raise RuntimeError(
+            "HeuristicProvider cannot chat. Set LLM_PROVIDER=openrouter|openai|anthropic "
+            "with an API key to enable conversational replies."
         )
 
 
@@ -104,6 +119,23 @@ class OpenAICompatibleProvider:
         response.raise_for_status()
         content = response.json()["choices"][0]["message"]["content"]
         return _parse_json_block(content)
+
+    def complete_chat(self, message: str, *, system: str) -> str:
+        response = httpx.post(
+            self.base_url,
+            headers={"Authorization": f"Bearer {self.api_key}", **self.extra_headers},
+            json={
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": message},
+                ],
+                "temperature": _CHAT_TEMPERATURE,
+            },
+            timeout=120,
+        )
+        response.raise_for_status()
+        return str(response.json()["choices"][0]["message"]["content"]).strip()
 
 
 class OpenRouterProvider(OpenAICompatibleProvider):
@@ -146,6 +178,26 @@ class AnthropicCompatibleProvider:
         response.raise_for_status()
         content = response.json()["content"][0]["text"]
         return _parse_json_block(content)
+
+    def complete_chat(self, message: str, *, system: str) -> str:
+        response = httpx.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": self.api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": self.model,
+                "max_tokens": 1024,
+                "temperature": _CHAT_TEMPERATURE,
+                "system": system,
+                "messages": [{"role": "user", "content": message}],
+            },
+            timeout=120,
+        )
+        response.raise_for_status()
+        return str(response.json()["content"][0]["text"]).strip()
 
 
 def build_llm_provider(settings: Settings) -> LLMProvider:

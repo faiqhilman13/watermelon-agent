@@ -1,5 +1,5 @@
 const stateUrl = "/api/state";
-const runUrl = "/api/run";
+const runStreamUrl = "/api/run/stream";
 const bootstrapUrl = "/api/bootstrap";
 
 const DEMOS = [
@@ -14,54 +14,12 @@ const DEMOS = [
   },
 ];
 
-const el = (id) => document.getElementById(id);
 let lastState = null;
 let capView = "all";
-
-/* ---------- helpers ---------- */
-function esc(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (c) => {
-    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-  });
-}
-
-function fmtMs(ms) {
-  ms = Number(ms) || 0;
-  if (ms >= 1000) return (ms / 1000).toFixed(ms >= 10000 ? 0 : 1) + "s";
-  return Math.round(ms) + "ms";
-}
-
-function timeAgo(iso) {
-  if (!iso) return "";
-  const t = new Date(iso).getTime();
-  if (Number.isNaN(t)) return "";
-  const s = Math.max(0, (Date.now() - t) / 1000);
-  if (s < 60) return Math.floor(s) + "s ago";
-  if (s < 3600) return Math.floor(s / 60) + "m ago";
-  if (s < 86400) return Math.floor(s / 3600) + "h ago";
-  return Math.floor(s / 86400) + "d ago";
-}
-
-function humanize(s) {
-  return String(s || "")
-    .replace(/_/g, " ")
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-function isOk(status) {
-  return status === true || status === 1 || status === "success" || status === "synthesized";
-}
-
-function statusPill(status) {
-  if (isOk(status)) return `<span class="pill good"><span class="dot good"></span>success</span>`;
-  if (status === false || status === 0 || status === "failed")
-    return `<span class="pill bad"><span class="dot bad"></span>failed</span>`;
-  return `<span class="pill">${esc(status || "pending")}</span>`;
-}
-
-function emptyBlock(msg) {
-  return `<div class="empty">${esc(msg)}</div>`;
-}
+let messages = [];
+let streaming = false;
+let selected = null; // { runId, report, markdown } when viewing a past run
+let inspectorOpen = true;
 
 /* ---------- top bar ---------- */
 function renderConfig(configured) {
@@ -90,36 +48,6 @@ function renderDemoChips() {
         el("instruction").focus();
       });
     });
-}
-
-/* ---------- KPIs ---------- */
-function kpi(label, value, detail) {
-  return `<div class="kpi"><span class="kpi-label">${esc(label)}</span><span class="kpi-value">${esc(value)}</span><span class="kpi-detail">${detail}</span></div>`;
-}
-
-function renderKpis(data) {
-  const runs = data.recentRuns || [];
-  const caps = data.capabilities || [];
-  const synth = caps.filter((c) => c.synthesized).length;
-  const okRuns = runs.filter((r) => isOk(r.success)).length;
-  const rate = runs.length ? Math.round((okRuns / runs.length) * 100) : 0;
-  const avgCalls = runs.length
-    ? (runs.reduce((a, r) => a + (r.api_calls || 0), 0) / runs.length).toFixed(1)
-    : "0";
-  const avgDur = runs.length
-    ? runs.reduce((a, r) => a + (r.duration_ms || 0), 0) / runs.length
-    : 0;
-  const allMetrics = Object.values(data.metrics || {}).flat();
-  const totalSynthAttempts = allMetrics.reduce((a, m) => a + (m.synthesis_attempts || 0), 0);
-
-  el("kpis").innerHTML = [
-    kpi("Runs", runs.length, `<b>${okRuns}</b> ok, <b>${runs.length - okRuns}</b> failed`),
-    kpi("Success rate", rate + "%", "across recent runs"),
-    kpi("Capabilities", caps.length, `<b>${synth}</b> synthesized, <b>${caps.length - synth}</b> primitive`),
-    kpi("Avg API calls", avgCalls, "per run"),
-    kpi("Synthesis", totalSynthAttempts, "attempts logged"),
-    kpi("Avg duration", fmtMs(avgDur), "per run"),
-  ].join("");
 }
 
 /* ---------- assignment evidence ---------- */
@@ -197,137 +125,19 @@ function renderLearning(metrics) {
     .join("");
 }
 
-/* ---------- run timeline ---------- */
-function renderRuns(runs) {
-  el("runCount").textContent = `${runs.length} recent`;
-  if (!runs.length) {
-    el("runs").innerHTML = emptyBlock("No runs yet. Run an instruction above.");
-    return;
-  }
-  const latestId = runs[0]?.id;
-  const rows = runs
-    .map((run) => {
-      const cls = run.id === latestId ? "is-latest" : "";
-      return `
-      <tr class="${cls}">
-        <td class="mono">${esc((run.id || "").slice(0, 7))}</td>
-        <td><span class="cell-goal">${esc(run.goal_type)}</span></td>
-        <td>${statusPill(run.success)}</td>
-        <td class="num mono">${esc(run.api_calls)}</td>
-        <td class="num mono">${esc(run.planner_retries)}</td>
-        <td class="num mono">${esc(run.validation_failures)}</td>
-        <td class="num mono">${fmtMs(run.duration_ms)}</td>
-        <td><span class="ago">${esc(timeAgo(run.started_at))}</span></td>
-      </tr>`;
-    })
-    .join("");
-  el("runs").innerHTML = `
-    <table>
-      <thead><tr>
-        <th>Run</th><th>Goal</th><th>Status</th>
-        <th class="num">Calls</th><th class="num">Synth</th><th class="num">Fail</th>
-        <th class="num">Dur</th><th>When</th>
-      </tr></thead>
-      <tbody>${rows}</tbody>
-    </table>`;
-}
-
 /* ---------- agent reasoning ---------- */
-function capPills(report) {
-  const out = [];
-  (report.synthesized_capabilities || []).forEach((c) =>
-    out.push(`<span class="pill accent">synthesized ${esc(c)}</span>`),
-  );
-  (report.reused_capabilities || []).forEach((c) =>
-    out.push(`<span class="pill info">reused ${esc(c)}</span>`),
-  );
-  return out.join(" ");
-}
-
-function reasonList(items, mods) {
-  return `<ul class="reason-list ${mods || ""}">${items
-    .map((i) => `<li>${esc(i)}</li>`)
-    .join("")}</ul>`;
-}
-
 function renderReasoning(report) {
-  if (!report) {
-    el("reasoningMeta").textContent = "";
-    el("reasoning").innerHTML = emptyBlock("No run yet.");
-    return;
-  }
-  el("reasoningMeta").textContent = report.run_id ? report.run_id.slice(0, 7) : "";
-  const decisions = report.decisions || [];
-  const updates = report.memory_updates || [];
-  const pills = capPills(report);
-  const blocks = [];
-  if (pills) blocks.push(`<div class="reason-group"><div class="chips">${pills}</div></div>`);
-  if (decisions.length)
-    blocks.push(
-      `<div class="reason-group"><div class="reason-label">Decisions</div>${reasonList(decisions)}</div>`,
-    );
-  if (updates.length)
-    blocks.push(
-      `<div class="reason-group"><div class="reason-label">Memory updates</div>${reasonList(updates, "mem")}</div>`,
-    );
-  el("reasoning").innerHTML = blocks.join("") || emptyBlock("No decisions recorded.");
+  el("reasoningMeta").textContent = report && report.run_id ? report.run_id.slice(0, 7) : "";
+  el("reasoning").innerHTML = reasoningHtml(report);
 }
 
 /* ---------- execution trace ---------- */
-function stepDuration(step) {
-  if (!step.started_at || !step.ended_at) return null;
-  const d = new Date(step.ended_at).getTime() - new Date(step.started_at).getTime();
-  return Number.isNaN(d) ? null : Math.max(0, d);
-}
-
 function renderTrace(report) {
-  if (!report || !(report.steps || []).length) {
-    el("traceMeta").textContent = "";
-    el("trace").innerHTML = emptyBlock("No execution steps yet.");
-    return;
-  }
-  el("traceMeta").textContent = `${report.goal_type} · ${report.api_calls} calls · ${fmtMs(report.duration_ms)}`;
-  el("trace").innerHTML = report.steps
-    .map((step) => {
-      const ok = isOk(step.status);
-      const dur = stepDuration(step);
-      const cost = [
-        `${step.api_calls || 0} call${step.api_calls === 1 ? "" : "s"}`,
-        dur != null ? fmtMs(dur) : null,
-      ]
-        .filter(Boolean)
-        .map((c) => `<span>${esc(c)}</span>`)
-        .join("");
-      const summary = step.output && step.output.summary;
-      const hasInputs = step.inputs && Object.keys(step.inputs).length;
-      const hasOutput = step.output && Object.keys(step.output).length;
-      let body = "";
-      if (step.error) {
-        body += `<div class="tstep-out err">${esc(step.error)}</div>`;
-        if (step.recovery_action)
-          body += `<p class="tstep-desc">Recovery: ${esc(step.recovery_action)}</p>`;
-      } else if (summary) {
-        body += `<div class="tstep-out">${esc(summary)}</div>`;
-      }
-      if (hasInputs || hasOutput) {
-        const payload = {};
-        if (hasInputs) payload.inputs = step.inputs;
-        if (hasOutput) payload.output = step.output;
-        body += `<details><summary>inputs / output</summary><pre>${esc(JSON.stringify(payload, null, 2))}</pre></details>`;
-      }
-      return `
-        <div class="tstep ${ok ? "ok" : "fail"}">
-          <div class="tstep-head">
-            <span class="tstep-idx">${esc(step.index)}</span>
-            <span class="tstep-op">${esc(step.capability)}</span>
-            ${ok ? "" : `<span class="pill bad">failed</span>`}
-            <span class="tstep-cost">${cost}</span>
-          </div>
-          <p class="tstep-desc">${esc(step.name)}</p>
-          ${body}
-        </div>`;
-    })
-    .join("");
+  el("traceMeta").textContent =
+    report && (report.steps || []).length
+      ? `${report.goal_type} · ${report.api_calls} calls · ${fmtMs(report.duration_ms)}`
+      : "";
+  el("trace").innerHTML = traceHtml(report);
 }
 
 /* ---------- learned memory ---------- */
@@ -479,20 +289,28 @@ function renderRaw(latestReport) {
 }
 
 /* ---------- orchestration ---------- */
-function render(data) {
-  lastState = data;
-  const report = data.latestReport?.json;
-  renderConfig(data.configured || {});
+function renderInspector(data) {
+  const report = selected ? selected.report : data.latestReport?.json || null;
+  const rawSource = selected
+    ? { json: selected.report, markdown: selected.markdown }
+    : data.latestReport;
   renderKpis(data);
-  renderAssignmentEvidence(data.assignmentEvidence || []);
-  renderLearning(data.metrics || {});
-  renderRuns(data.recentRuns || []);
   renderReasoning(report);
   renderTrace(report);
-  renderMemory(data.constraints || []);
+  renderLearning(data.metrics || {});
   renderCapabilities();
+  renderMemory(data.constraints || []);
   renderAttempts(data.capabilityAttempts || []);
-  renderRaw(data.latestReport);
+  renderAssignmentEvidence(data.assignmentEvidence || []);
+  renderRaw(rawSource);
+}
+
+function render(data) {
+  lastState = data;
+  renderConfig(data.configured || {});
+  renderHistory(data.recentRuns || []);
+  renderInspector(data);
+  if (!streaming) renderChat();
 }
 
 function setLoading(on) {
@@ -532,52 +350,574 @@ async function postJson(url, payload) {
   return response.json();
 }
 
-async function runInstruction() {
-  const instruction = el("instruction").value.trim();
-  if (!instruction) return;
-  el("runBtn").disabled = true;
-  setLoading(true);
-  const status = el("statusLine");
-  status.className = "status-line";
-  status.textContent = "Running instruction...";
-  try {
-    const result = await postJson(runUrl, { instruction });
-    status.className = `status-line ${result.ok ? "ok" : "err"}`;
-    status.textContent = result.ok ? "Run complete." : `Run failed: ${result.error}`;
-  } catch (err) {
-    status.className = "status-line err";
-    status.textContent = `Run failed: ${err.message}`;
-  } finally {
-    el("runBtn").disabled = false;
-    await refresh();
+/* ===================================================================== */
+/* Sidebar history                                                       */
+/* ===================================================================== */
+function renderHistory(runs) {
+  const box = el("history");
+  if (!box) return;
+  if (!runs.length) {
+    box.innerHTML = `<div class="empty">No runs yet — say hi 👋</div>`;
+    return;
+  }
+  box.innerHTML = runs
+    .map((run) => {
+      const ok = isOk(run.success);
+      const title = run.instruction || goalLabel(run.goal_type);
+      const active = selected && selected.runId === run.id ? " active" : "";
+      return `
+        <button class="history-item${active}" data-run="${esc(run.id)}" type="button">
+          <div class="history-item-top">
+            <span class="dot ${ok ? "good" : "bad"}"></span>
+            <span class="history-item-title">${esc(title)}</span>
+          </div>
+          <div class="history-item-sub">
+            <span class="goal">${esc(goalLabel(run.goal_type))}</span>
+            <span>${esc(timeAgo(run.started_at))}</span>
+          </div>
+        </button>`;
+    })
+    .join("");
+  box.querySelectorAll("[data-run]").forEach((node) => {
+    node.addEventListener("click", () => selectRun(node.dataset.run));
+  });
+}
+
+function highlightHistory() {
+  document.querySelectorAll(".history-item").forEach((node) => {
+    node.classList.toggle("active", Boolean(selected) && node.dataset.run === selected.runId);
+  });
+}
+
+/* ===================================================================== */
+/* Chat thread                                                           */
+/* ===================================================================== */
+const FRIENDLY_OPS = {
+  load_sandbox: "Opening your workspace",
+  ensure_schema: "Checking your task fields",
+  query_tasks: "Searching your tasks",
+  normalize_tasks: "Reading the results",
+  filter_age: "Finding the stale ones",
+  group_tasks: "Grouping by priority and area",
+  create_task: "Creating the task in Notion",
+  write_report: "Writing the report page",
+  update_tasks: "Updating the tasks",
+  validate_created: "Double-checking it saved",
+};
+
+function friendlyOp(op) {
+  return FRIENDLY_OPS[op] || String(op || "").replace(/_/g, " ");
+}
+
+function nextId() {
+  return "m" + Math.random().toString(36).slice(2, 9);
+}
+
+function newAgentMessage() {
+  const agent = {
+    id: nextId(),
+    role: "agent",
+    notes: [],
+    steps: [],
+    result: null,
+    learn: null,
+    report: null,
+    done: false,
+  };
+  messages.push(agent);
+  return agent;
+}
+
+function applyEvent(agent, ev) {
+  switch (ev.type) {
+    case "start":
+      agent.notes.push({ cls: "work", text: ev.text });
+      break;
+    case "plan":
+      agent.notes.push({ cls: "plan", text: ev.text });
+      break;
+    case "reuse":
+    case "synthesized":
+      agent.notes.push({ cls: "learn", text: ev.text });
+      break;
+    case "synthesize":
+      agent.notes.push({ cls: "work", text: ev.text });
+      break;
+    case "synthesis_failed":
+    case "unsupported":
+      agent.notes.push({ cls: "bad", text: ev.text });
+      break;
+    case "chat":
+      agent.notes.push({ cls: "chat", text: ev.text });
+      break;
+    case "step_start":
+      agent.steps.push({ op: ev.op, text: ev.text, status: "running", calls: 0 });
+      break;
+    case "step_end":
+      for (let i = agent.steps.length - 1; i >= 0; i--) {
+        if (agent.steps[i].op === ev.op && agent.steps[i].status === "running") {
+          agent.steps[i].status = ev.status;
+          agent.steps[i].text = ev.text;
+          agent.steps[i].calls = ev.api_calls || 0;
+          break;
+        }
+      }
+      break;
+    default:
+      break;
   }
 }
 
-async function bootstrap() {
-  el("bootstrapBtn").disabled = true;
+function buildResult(report) {
+  const ok = Boolean(report.success);
+  const goal = report.goal_type;
+  let head = ok ? "✅ Done" : "⚠️ I couldn't finish that one";
+  const lines = [];
+  let url = null;
+
+  if (goal === "generic") {
+    // A successful chat reply is already shown as its own note bubble above, so no
+    // redundant result card. The canned fallback (no LLM, or the chat call failed)
+    // still gets one so it doesn't look like a silent no-op.
+    const replied = findStep(report, "agent.explain_unsupported")?.output?.reply;
+    if (replied) return null;
+    head = "🤔 Not sure about that one";
+    lines.push(
+      findStep(report, "agent.explain_unsupported")?.output?.summary ||
+        "I'm not sure how to do that one yet.",
+    );
+    return { ok, head, lines, url };
+  }
+
+  if (ok && goal === "create_task") {
+    head = "✅ Created your task in Notion";
+    url = findStep(report, "create_task")?.output?.url || null;
+  } else if (ok && goal === "triage_report") {
+    head = "✅ Built your triage report";
+    const count = findStep(report, "normalize_tasks")?.output?.tasks?.length;
+    if (typeof count === "number")
+      lines.push(
+        `Looked at ${count} open task${count === 1 ? "" : "s"} and grouped them by priority and area.`,
+      );
+    url = findStep(report, "write_report")?.output?.url || null;
+  } else if (ok && goal === "stale_backlog_review") {
+    const n = findStep(report, "update_tasks")?.output?.updated?.length ?? 0;
+    if (n > 0) {
+      head = `✅ Updated ${n} stale task${n === 1 ? "" : "s"}`;
+      lines.push("Added an agent note and moved them to Backlog Review.");
+    } else {
+      head = "✅ Checked your backlog";
+      lines.push(
+        "Nothing was old enough to be stale, so I left everything as-is — no invented changes.",
+      );
+    }
+  } else if (!ok) {
+    const failed = (report.steps || []).find((s) => s.status === "failed");
+    if (failed?.error) lines.push(String(failed.error).slice(0, 240));
+    if ((report.rollback_actions || []).length)
+      lines.push("I rolled back the changes I'd already made, so nothing was left half-done.");
+  }
+
+  if (!url) {
+    for (const s of report.steps || []) {
+      if (s.output && s.output.url) url = s.output.url;
+    }
+  }
+  return { ok, head, lines, url };
+}
+
+function buildLearnLine(report) {
+  const goal = report.goal_type;
+  const rows = (lastState && lastState.metrics && lastState.metrics[goal]) || [];
+  if ((report.synthesized_capabilities || []).length) {
+    return "✨ This one was new to me — I taught myself how to do it and saved the skill, so next time it's instant.";
+  }
+  if ((report.reused_capabilities || []).length) {
+    let tail = "";
+    if (rows.length >= 2) {
+      const first = rows[0];
+      const last = rows[rows.length - 1];
+      const fc = first.api_calls || 0;
+      const lc = last.api_calls || 0;
+      const fd = first.duration_ms || 0;
+      const ld = last.duration_ms || 0;
+      const parts = [];
+      if (lc < fc) parts.push(`${fc} → ${lc} Notion calls`);
+      if (fd && ld && ld < fd) {
+        const x = fd / Math.max(1, ld);
+        if (x >= 1.4) parts.push(`${x >= 10 ? Math.round(x) : x.toFixed(1)}× faster`);
+      }
+      if (parts.length) tail = ` — ${parts.join(", ")}`;
+    }
+    return `⚡ I reused a skill I built earlier instead of rebuilding it${tail}.`;
+  }
+  return null;
+}
+
+function noteIcon(cls) {
+  if (cls === "learn") return "💡";
+  if (cls === "bad") return "⚠️";
+  if (cls === "plan") return "🎯";
+  if (cls === "work") return "⏳";
+  if (cls === "chat") return "🍉";
+  return "•";
+}
+
+function noteHtml(note) {
+  return `<div class="note ${note.cls}"><span class="ni">${noteIcon(note.cls)}</span><span>${esc(note.text)}</span></div>`;
+}
+
+function stepHtml(step) {
+  let icon;
+  if (step.status === "running") icon = `<span class="spin"></span>`;
+  else if (step.status === "failed") icon = "✕";
+  else icon = "✓";
+  const cls = step.status === "failed" ? "failed" : step.status === "running" ? "" : "success";
+  const calls =
+    step.status !== "running" && step.calls
+      ? `<span class="scalls">${step.calls} call${step.calls === 1 ? "" : "s"}</span>`
+      : "";
+  return `<li class="${cls}"><span class="si">${icon}</span><span>${esc(step.text)}</span>${calls}</li>`;
+}
+
+function howHtml(report) {
+  const steps = report.steps || [];
+  if (!steps.length) return "";
+  const rows = steps
+    .map((s) => {
+      const cls = s.status === "failed" ? " failed" : "";
+      const dur =
+        s.started_at && s.ended_at ? fmtMs(new Date(s.ended_at) - new Date(s.started_at)) : "";
+      const meta = [`${s.api_calls || 0} call${s.api_calls === 1 ? "" : "s"}`, dur]
+        .filter(Boolean)
+        .join(" · ");
+      return `<div class="how-step${cls}"><span class="op">${esc(s.capability)}</span><span class="meta">${esc(meta)}</span></div>`;
+    })
+    .join("");
+  const synth = report.synthesis_attempts ? ` · ${report.synthesis_attempts} synth` : "";
+  const meta = `${esc(report.goal_type)} · ${report.api_calls} call${report.api_calls === 1 ? "" : "s"} · ${fmtMs(report.duration_ms)}${synth}`;
+  return `
+    <details class="how">
+      <summary>How I did this (${steps.length} step${steps.length === 1 ? "" : "s"})</summary>
+      <div class="how-body">
+        <div class="how-meta">${meta}</div>
+        ${rows}
+      </div>
+    </details>`;
+}
+
+function renderMessage(m) {
+  if (m.role === "system") return `<div class="chat-system">${esc(m.text)}</div>`;
+  if (m.role === "user") {
+    return `<div class="msg user"><div class="avatar">🧑</div><div class="bubble">${esc(m.text)}</div></div>`;
+  }
+  const notes = m.notes.map(noteHtml).join("");
+  const steps = m.steps.length ? `<ul class="steps">${m.steps.map(stepHtml).join("")}</ul>` : "";
+  let result = "";
+  if (m.result) {
+    const r = m.result;
+    const link = r.url
+      ? `<a class="notion-link" href="${esc(r.url)}" target="_blank" rel="noopener">Open in Notion ↗</a>`
+      : "";
+    const lines = (r.lines || []).map((l) => `<p>${esc(l)}</p>`).join("");
+    result = `<div class="result ${r.ok ? "" : "fail"}"><div class="result-head">${esc(r.head)}</div>${lines}${link}</div>`;
+  }
+  const learn = m.learn
+    ? `<div class="note learn"><span class="ni">💡</span><span>${esc(m.learn)}</span></div>`
+    : "";
+  const how = m.done && m.report ? howHtml(m.report) : "";
+  return `
+    <div class="msg agent">
+      <div class="avatar">🍉</div>
+      <div class="bubble">${notes}${steps}${result}${learn}${how}</div>
+    </div>`;
+}
+
+function onboardingHtml() {
+  const configured = lastState && lastState.configured && lastState.configured.notion;
+  const sandbox = lastState && lastState.sandbox && lastState.sandbox.sandbox_page_id;
+  if (!configured) {
+    return `
+      <div class="chat-empty">
+        <span class="emoji">🍉</span>
+        <p>Hi! I'm your Notion agent.</p>
+        <p class="warn-text">Notion isn't connected yet — add your token and parent page, then restart the server.</p>
+        <p class="hint-text">Once connected, just tell me what to do in plain English.</p>
+      </div>`;
+  }
+  if (!sandbox) {
+    return `
+      <div class="chat-empty">
+        <span class="emoji">🍉</span>
+        <p>Hi! I'm your Notion agent.</p>
+        <p>First I need a little workspace to play in — a sandbox page and a tasks database in your Notion.</p>
+        <button id="setupBtn" class="btn primary" type="button">Set up my workspace</button>
+      </div>`;
+  }
+  return `
+    <div class="chat-empty">
+      <span class="emoji">🍉</span>
+      <p>Hi! Tell me what to do and I'll take care of it in Notion.</p>
+      <p class="hint-text">Try a quick example below, or just type your own request.</p>
+    </div>`;
+}
+
+function renderChat() {
+  const thread = el("chatThread");
+  if (!thread) return;
+  if (!messages.length) {
+    thread.innerHTML = onboardingHtml();
+    bindChatActions();
+    return;
+  }
+  thread.innerHTML = messages.map(renderMessage).join("");
+  bindChatActions();
+  scrollChat();
+}
+
+function scrollChat() {
+  const thread = el("chatThread");
+  if (thread) thread.scrollTop = thread.scrollHeight;
+}
+
+function bindChatActions() {
+  const setupBtn = el("setupBtn");
+  if (setupBtn) setupBtn.addEventListener("click", bootstrap);
+}
+
+/* ===================================================================== */
+/* Streaming run                                                         */
+/* ===================================================================== */
+async function sendInstruction(text) {
+  const instruction = (text != null ? text : el("instruction").value).trim();
+  if (!instruction || streaming) return;
+  if (selected) {
+    selected = null;
+    messages = [];
+    highlightHistory();
+  }
+  el("instruction").value = "";
+  messages.push({ id: nextId(), role: "user", text: instruction });
+  const agent = newAgentMessage();
+  streaming = true;
+  el("runBtn").disabled = true;
+  el("instruction").disabled = true;
+  el("threadTitle").textContent =
+    instruction.length > 48 ? instruction.slice(0, 48) + "…" : instruction;
+  el("threadSub").textContent = "working…";
   setLoading(true);
-  const status = el("statusLine");
-  status.className = "status-line";
-  status.textContent = "Bootstrapping sandbox...";
+  renderChat();
+
+  try {
+    const response = await fetch(runStreamUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ instruction }),
+    });
+    if (!response.ok || !response.body) throw new Error(`stream failed (${response.status})`);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finished = false;
+    while (!finished) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop();
+      for (const frame of frames) {
+        const line = frame.split("\n").find((l) => l.startsWith("data:"));
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line.slice(5).trim());
+        } catch (e) {
+          continue;
+        }
+        if (msg.kind === "event") {
+          applyEvent(agent, msg.data);
+          renderChat();
+        } else if (msg.kind === "done") {
+          agent.report = msg.data;
+          agent.result = buildResult(msg.data);
+          agent.done = true;
+          finished = true;
+          renderChat();
+        } else if (msg.kind === "error") {
+          agent.done = true;
+          agent.result = {
+            ok: false,
+            head: "⚠️ Something went wrong",
+            lines: [String(msg.data)],
+            url: null,
+          };
+          finished = true;
+          renderChat();
+        }
+      }
+    }
+    agent.done = true;
+  } catch (err) {
+    agent.done = true;
+    agent.result = {
+      ok: false,
+      head: "⚠️ Couldn't reach the agent",
+      lines: [err.message],
+      url: null,
+    };
+  } finally {
+    streaming = false;
+    el("runBtn").disabled = false;
+    el("instruction").disabled = false;
+    setLoading(false);
+    el("threadSub").textContent = "";
+    await refresh();
+    if (agent.report) {
+      agent.learn = buildLearnLine(agent.report);
+      renderChat();
+    }
+    el("instruction").focus();
+  }
+}
+
+/* ===================================================================== */
+/* History selection + reconstructed transcript                          */
+/* ===================================================================== */
+function reconstructTranscript(report) {
+  const out = [{ id: nextId(), role: "user", text: report.instruction || "(no instruction)" }];
+  const agent = {
+    id: nextId(),
+    role: "agent",
+    notes: [],
+    steps: (report.steps || []).map((s) => ({
+      op: s.capability,
+      text: friendlyOp(s.capability),
+      status: s.status === "failed" ? "failed" : "success",
+      calls: s.api_calls || 0,
+    })),
+    result: buildResult(report),
+    learn: buildLearnLine(report),
+    report,
+    done: true,
+  };
+  if ((report.synthesized_capabilities || []).length)
+    agent.notes.push({ cls: "learn", text: "Built a new skill from scratch for this one." });
+  else if ((report.reused_capabilities || []).length)
+    agent.notes.push({ cls: "learn", text: "Reused a skill I taught myself earlier." });
+  const replied = findStep(report, "agent.explain_unsupported")?.output?.reply;
+  if (replied) agent.notes.push({ cls: "chat", text: replied });
+  out.push(agent);
+  return out;
+}
+
+async function selectRun(runId) {
+  if (streaming) return;
+  setLoading(true);
+  try {
+    const res = await fetch(`/api/report?run_id=${encodeURIComponent(runId)}`);
+    const data = await res.json();
+    if (!data.ok) {
+      showError(data.error || "Could not load that run.");
+      return;
+    }
+    selected = { runId, report: data.report.json, markdown: data.report.markdown };
+    messages = reconstructTranscript(selected.report);
+    const title = selected.report.instruction || goalLabel(selected.report.goal_type);
+    el("threadTitle").textContent = title.length > 48 ? title.slice(0, 48) + "…" : title;
+    el("threadSub").textContent = selected.report.run_id ? selected.report.run_id.slice(0, 7) : "";
+    renderChat();
+    renderInspector(lastState || {});
+    highlightHistory();
+    openInspector();
+    showError(null);
+  } catch (err) {
+    showError(`Could not load that run: ${err.message}`);
+  } finally {
+    setLoading(false);
+  }
+}
+
+function newChat() {
+  if (streaming) return;
+  selected = null;
+  messages = [];
+  el("threadTitle").textContent = "New chat";
+  el("threadSub").textContent = "";
+  renderChat();
+  highlightHistory();
+  el("instruction").focus();
+}
+
+/* ===================================================================== */
+/* Bootstrap + inspector toggle                                          */
+/* ===================================================================== */
+async function bootstrap() {
+  if (streaming) return;
+  el("bootstrapBtn").disabled = true;
+  const setupBtn = el("setupBtn");
+  if (setupBtn) setupBtn.disabled = true;
+  setLoading(true);
+  selected = null;
+  messages.push({ id: nextId(), role: "system", text: "Setting up your Notion workspace…" });
+  renderChat();
   try {
     const result = await postJson(bootstrapUrl, { seedDemoData: true });
-    status.className = `status-line ${result.ok ? "ok" : "err"}`;
-    status.textContent = result.ok ? "Bootstrap complete." : `Bootstrap failed: ${result.error}`;
+    if (result.ok) {
+      const status = result.result && result.result.status;
+      messages.push({
+        id: nextId(),
+        role: "system",
+        text:
+          status === "already_bootstrapped"
+            ? "Workspace was already set up — good to go."
+            : "Workspace ready ✅ — created a sandbox page and a tasks database. Ask me anything.",
+      });
+    } else {
+      messages.push({ id: nextId(), role: "system", text: `Setup failed: ${result.error}` });
+    }
   } catch (err) {
-    status.className = "status-line err";
-    status.textContent = `Bootstrap failed: ${err.message}`;
+    messages.push({ id: nextId(), role: "system", text: `Setup failed: ${err.message}` });
   } finally {
     el("bootstrapBtn").disabled = false;
+    setLoading(false);
     await refresh();
   }
 }
 
+function applyInspector() {
+  const app = el("app");
+  app.classList.toggle("no-inspector", !inspectorOpen);
+  app.classList.toggle("show-inspector", inspectorOpen);
+}
+
+function toggleInspector() {
+  inspectorOpen = !inspectorOpen;
+  applyInspector();
+}
+
+function openInspector() {
+  inspectorOpen = true;
+  applyInspector();
+}
+
+function closeInspector() {
+  inspectorOpen = false;
+  applyInspector();
+}
+
+/* ===================================================================== */
+/* Wiring                                                                */
+/* ===================================================================== */
 el("refreshBtn").addEventListener("click", refresh);
-el("runBtn").addEventListener("click", runInstruction);
+el("runBtn").addEventListener("click", () => sendInstruction());
 el("bootstrapBtn").addEventListener("click", bootstrap);
+el("newChatBtn").addEventListener("click", newChat);
+el("inspectorToggle").addEventListener("click", toggleInspector);
+el("inspectorClose").addEventListener("click", closeInspector);
 el("instruction").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") runInstruction();
+  if (event.key === "Enter") sendInstruction();
 });
 
 renderDemoChips();
+renderChat();
 refresh();

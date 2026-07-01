@@ -209,6 +209,16 @@ class OpContext:
     inputs: dict[str, Any] = field(default_factory=dict)
     scratch: dict[str, Any] = field(default_factory=dict)
     dry_run: bool = False
+    on_event: Callable[[dict[str, Any]], None] | None = None
+
+    def emit(self, payload: dict[str, Any]) -> None:
+        """Push a live progress event to a listener (e.g. the chat UI stream)."""
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(payload)
+        except Exception:  # noqa: BLE001 - progress streaming must never break execution
+            pass
 
     def sandbox(self) -> dict[str, Any]:
         sandbox = self.scratch.get("sandbox")
@@ -507,11 +517,32 @@ def _op_label(op: dict[str, Any]) -> str:
     return spec.description if spec else op["op"]
 
 
+# Plain-English labels for the chat stream, one per primitive op.
+FRIENDLY_OP_LABELS: dict[str, str] = {
+    "load_sandbox": "Opening your workspace",
+    "ensure_schema": "Checking your task fields",
+    "query_tasks": "Searching your tasks",
+    "normalize_tasks": "Reading the results",
+    "filter_age": "Finding the stale ones",
+    "group_tasks": "Grouping by priority and area",
+    "create_task": "Creating the task in Notion",
+    "write_report": "Writing the report page",
+    "update_tasks": "Updating the tasks",
+    "validate_created": "Double-checking it saved",
+}
+
+
+def friendly_op(op_name: str) -> str:
+    return FRIENDLY_OP_LABELS.get(op_name, op_name.replace("_", " ").capitalize())
+
+
 def execute_recipe(recipe: list[dict[str, Any]], ctx: OpContext) -> None:
     """Run a recipe, appending one StepReport per op. Stops on the first failure
     and re-raises so the caller can record a partial-failure report."""
     for index, op in enumerate(recipe, start=1):
         before_calls = ctx.notion.call_count
+        label = friendly_op(op["op"])
+        ctx.emit({"type": "step_start", "index": index, "op": op["op"], "text": label})
         step = StepReport(
             index=index,
             name=_op_label(op),
@@ -533,7 +564,32 @@ def execute_recipe(recipe: list[dict[str, Any]], ctx: OpContext) -> None:
             step.ended_at = datetime.now(timezone.utc)
             ctx.report.steps.append(step)
             ctx.report.validation_failures += 1
+            ctx.emit(
+                {
+                    "type": "step_end",
+                    "index": index,
+                    "op": op["op"],
+                    "status": "failed",
+                    "api_calls": step.api_calls,
+                    "text": label,
+                }
+            )
             raise
         step.api_calls = ctx.notion.call_count - before_calls
         step.ended_at = datetime.now(timezone.utc)
         ctx.report.steps.append(step)
+        done_text = label
+        if op["op"] == "ensure_schema" and isinstance(step.output, dict) and step.output.get(
+            "reused"
+        ):
+            done_text = "Reused what I already learned about your tasks (no extra calls)"
+        ctx.emit(
+            {
+                "type": "step_end",
+                "index": index,
+                "op": op["op"],
+                "status": "success",
+                "api_calls": step.api_calls,
+                "text": done_text,
+            }
+        )

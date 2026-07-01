@@ -417,6 +417,15 @@ class MemoryStore:
             return None
         return {"json": _loads(row["report_json"], {}), "markdown": row["report_markdown"]}
 
+    def get_report(self, run_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "select report_json, report_markdown from execution_runs where id = ?",
+            (run_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return {"json": _loads(row["report_json"], {}), "markdown": row["report_markdown"]}
+
     def recent_runs(self, limit: int = 5) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """

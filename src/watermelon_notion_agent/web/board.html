@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Watermelon Notion Agent — Board</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="loadbar" class="loadbar" hidden></div>
+
+    <div class="board-app">
+      <header class="board-topbar">
+        <div class="board-brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div>
+            <h1>Watermelon</h1>
+            <p>Run board</p>
+          </div>
+        </div>
+        <div class="board-actions">
+          <a class="btn ghost" href="/">← Chat</a>
+          <button id="boardRefreshBtn" class="btn ghost" type="button">Refresh</button>
+        </div>
+      </header>
+
+      <div class="board-body">
+        <div id="errorBanner" class="banner" hidden></div>
+
+        <section id="kpis" class="kpis board-kpis"></section>
+
+        <div id="board" class="board"></div>
+      </div>
+    </div>
+
+    <div id="drawerScrim" class="drawer-scrim" hidden></div>
+    <aside id="drawer" class="drawer">
+      <header class="insp-head">
+        <h2 id="drawerTitle">Run detail</h2>
+        <button id="drawerClose" class="icon-btn" type="button" title="Close">✕</button>
+      </header>
+      <div class="insp-body">
+        <section id="drawerMeta" class="drawer-meta"></section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div class="panel-title"><h2>Reasoning</h2></div>
+          </div>
+          <div id="drawerReasoning" class="stack"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div class="panel-title"><h2>Execution trace</h2><span class="panel-sub">Recipe ops, cost, timing</span></div>
+            <span id="drawerTraceMeta" class="tag mono"></span>
+          </div>
+          <div id="drawerTrace" class="trace"></div>
+        </section>
+
+        <section class="panel">
+          <details>
+            <summary class="panel-head as-summary">
+              <div class="panel-title"><h2>Raw report</h2><span class="panel-sub">Markdown</span></div>
+            </summary>
+            <pre id="drawerRaw">No report loaded.</pre>
+          </details>
+        </section>
+      </div>
+    </aside>
+
+    <script src="/shared.js"></script>
+    <script src="/board.js"></script>
+  </body>
+</html>

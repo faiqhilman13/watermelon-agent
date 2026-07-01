@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
+import queue
 import threading
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .agent import NotionAgent
 from .config import Settings
@@ -90,7 +91,7 @@ def _assignment_evidence(
     ]
 
 
-def build_dashboard_state(settings: Settings) -> dict[str, Any]:
+def build_dashboard_state(settings: Settings, *, run_limit: int = 12) -> dict[str, Any]:
     memory = MemoryStore(settings.memory_db_path)
     try:
         notion_token_set = bool(settings.notion_token and settings.notion_token != "secret_xxx")
@@ -98,7 +99,7 @@ def build_dashboard_state(settings: Settings) -> dict[str, Any]:
             settings.notion_parent_page_id
             and settings.notion_parent_page_id != "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
         )
-        runs = memory.recent_runs(12)
+        runs = memory.recent_runs(run_limit)
         capabilities = memory.list_capabilities()
         attempts = memory.recent_capability_attempts(20)
         constraints = memory.list_constraints()
@@ -183,19 +184,34 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if parsed.path == "/":
             self._send_file(UI_DIR / "index.html", "text/html; charset=utf-8")
             return
+        if parsed.path == "/board":
+            self._send_file(UI_DIR / "board.html", "text/html; charset=utf-8")
+            return
         if parsed.path == "/styles.css":
             self._send_file(UI_DIR / "styles.css", "text/css; charset=utf-8")
+            return
+        if parsed.path == "/shared.js":
+            self._send_file(UI_DIR / "shared.js", "text/javascript; charset=utf-8")
             return
         if parsed.path == "/app.js":
             self._send_file(UI_DIR / "app.js", "text/javascript; charset=utf-8")
             return
+        if parsed.path == "/board.js":
+            self._send_file(UI_DIR / "board.js", "text/javascript; charset=utf-8")
+            return
         if parsed.path == "/api/state":
-            self._send_json(build_dashboard_state(self.settings))
+            self._handle_state(parsed.query)
+            return
+        if parsed.path == "/api/report":
+            self._handle_report(parsed.query)
             return
         self._send_error(HTTPStatus.NOT_FOUND, "Not found")
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/api/run/stream":
+            self._handle_run_stream()
+            return
         if parsed.path == "/api/run":
             self._handle_run()
             return
@@ -203,6 +219,79 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._handle_bootstrap()
             return
         self._send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+    def _handle_run_stream(self) -> None:
+        """Run an instruction and stream the agent's progress as Server-Sent Events.
+
+        The agent runs in a worker thread and pushes friendly progress events onto a
+        queue; this handler drains the queue and writes one SSE frame per event so the
+        chat UI can show the agent working step by step in real time.
+        """
+        payload = _read_json(self)
+        instruction = str(payload.get("instruction") or "").strip()
+        if not instruction:
+            self._send_error(HTTPStatus.BAD_REQUEST, "Instruction is required")
+            return
+        events: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+        def worker() -> None:
+            memory = MemoryStore(self.settings.memory_db_path)
+            agent: NotionAgent | None = None
+            try:
+                agent = _make_agent(self.settings, memory)
+                report = agent.run(instruction, on_event=lambda ev: events.put(("event", ev)))
+                events.put(("done", report.model_dump(mode="json")))
+            except Exception as exc:  # noqa: BLE001 - surfaced to the client as an error frame
+                events.put(("error", str(exc)))
+            finally:
+                if agent:
+                    agent.notion.close()
+                memory.close()
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("content-type", "text/event-stream; charset=utf-8")
+        self.send_header("cache-control", "no-cache")
+        self.send_header("connection", "keep-alive")
+        self.send_header("x-accel-buffering", "no")
+        self.end_headers()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        while True:
+            kind, data = events.get()
+            frame = json.dumps({"kind": kind, "data": data}, default=str)
+            try:
+                self.wfile.write(f"data: {frame}\n\n".encode("utf-8"))
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                break
+            if kind in {"done", "error"}:
+                break
+
+    def _handle_state(self, query: str) -> None:
+        run_limit = 12
+        raw_limit = (parse_qs(query).get("limit") or [""])[0].strip()
+        if raw_limit:
+            try:
+                run_limit = max(1, min(int(raw_limit), 500))
+            except ValueError:
+                pass
+        self._send_json(build_dashboard_state(self.settings, run_limit=run_limit))
+
+    def _handle_report(self, query: str) -> None:
+        run_id = (parse_qs(query).get("run_id") or [""])[0].strip()
+        if not run_id:
+            self._send_error(HTTPStatus.BAD_REQUEST, "run_id is required")
+            return
+        memory = MemoryStore(self.settings.memory_db_path)
+        try:
+            report = memory.get_report(run_id)
+        finally:
+            memory.close()
+        if not report:
+            self._send_error(HTTPStatus.NOT_FOUND, "Report not found")
+            return
+        self._send_json({"ok": True, "report": report})
 
     def _handle_run(self) -> None:
         payload = _read_json(self)

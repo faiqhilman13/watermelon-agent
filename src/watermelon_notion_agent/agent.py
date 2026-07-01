@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from collections.abc import Callable
+
 from . import payloads
 from .capabilities import CapabilityRegistry, CapabilitySynthesisError
 from .llm import LLMProvider
@@ -13,6 +15,33 @@ from .notion import NotionClient, extract_initial_data_source_id
 from .planner import Planner
 from .recipes import OpContext, execute_recipe
 from .synthesis import HeuristicSynthesizer, SynthesisRequest, Synthesizer
+
+EventSink = Callable[[dict[str, Any]], None]
+
+# Plain-English names for each goal, used in the chat stream.
+_GOAL_FRIENDLY: dict[GoalType, str] = {
+    GoalType.CREATE_TASK: "create a task",
+    GoalType.TRIAGE_REPORT: "build a triage report",
+    GoalType.STALE_BACKLOG_REVIEW: "clean up stale tasks",
+    GoalType.GENERIC: "help with that",
+}
+
+_CHAT_SYSTEM = (
+    "You are the Watermelon Notion agent, chatting inside a demo console. Reply "
+    "naturally and conversationally, like a normal chat assistant -- greetings, small "
+    "talk, and general questions all deserve a real reply, not a refusal. "
+    "You also have three real Notion capabilities: creating an engineering task, "
+    "building a weekly triage report of unowned open tasks, and finding stale "
+    "low-priority tasks to move to Backlog Review. If the user's request sounds like "
+    "one of those three, briefly say so and ask them to phrase it as an instruction "
+    "(e.g. \"create a task for ...\"). Keep replies short -- a few sentences at most."
+)
+
+
+def _friendly_goal(goal_type: GoalType, confidence: float) -> str:
+    label = _GOAL_FRIENDLY.get(goal_type, goal_type.value.replace("_", " "))
+    suffix = f" (I'm {round(confidence * 100)}% sure.)" if confidence else ""
+    return f"Got it — you want me to {label}.{suffix}"
 
 
 class NotionAgent:
@@ -88,13 +117,30 @@ class NotionAgent:
     # ------------------------------------------------------------------ #
     # Instruction execution
     # ------------------------------------------------------------------ #
-    def run(self, instruction: str) -> ExecutionReport:
+    def run(self, instruction: str, on_event: EventSink | None = None) -> ExecutionReport:
+        def emit(payload: dict[str, Any]) -> None:
+            if on_event is None:
+                return
+            try:
+                on_event(payload)
+            except Exception:  # noqa: BLE001 - streaming must never break a run
+                pass
+
+        emit({"type": "start", "text": "Got it — working on it…"})
         plan = self.planner.plan(instruction)
         report = ExecutionReport(instruction=instruction, goal_type=plan.goal.goal_type)
         report.decisions.append(
             f"Classified instruction as {plan.goal.goal_type.value} "
             f"with {plan.planner_source} planner "
             f"(confidence {plan.goal.confidence:.2f}): {plan.goal.rationale}"
+        )
+        emit(
+            {
+                "type": "plan",
+                "goal_type": plan.goal.goal_type.value,
+                "confidence": plan.goal.confidence,
+                "text": _friendly_goal(plan.goal.goal_type, plan.goal.confidence),
+            }
         )
         if plan.planner_error:
             report.decisions.append(
@@ -107,25 +153,43 @@ class NotionAgent:
         step = plan.steps[0]
 
         if step.capability == "agent.explain_unsupported":
-            self._report_unsupported(report, step)
+            self._handle_generic(report, step, instruction, emit)
         else:
-            spec = self._resolve_capability(step, plan.goal.fields, report)
+            spec = self._resolve_capability(step, plan.goal.fields, report, emit)
             if spec is not None:
-                self._execute_capability(spec.recipe, plan.goal.fields, report)
+                self._execute_capability(spec.recipe, plan.goal.fields, report, emit)
 
         report.finish()
         self._persist_learning(report)
         self.memory.store_report(report)
         self._write_report_files(report)
+        emit({"type": "done", "run_id": report.run_id})
         return report
 
-    def _resolve_capability(self, step: PlanStep, fields: dict[str, Any], report: ExecutionReport):
+    def _resolve_capability(
+        self,
+        step: PlanStep,
+        fields: dict[str, Any],
+        report: ExecutionReport,
+        emit: EventSink,
+    ):
         existing = self.memory.get_capability(step.capability)
         if existing is not None and existing.synthesized and existing.recipe:
             report.reused_capabilities.append(existing.name)
             report.decisions.append(
                 f"Reused capability `{existing.name}` from memory "
                 f"({len(existing.recipe)} ops); no synthesis needed."
+            )
+            emit(
+                {
+                    "type": "reuse",
+                    "capability": existing.name,
+                    "ops": len(existing.recipe),
+                    "text": (
+                        "I already know how to do this — reusing a skill I taught myself "
+                        f"earlier ({len(existing.recipe)} steps), no rebuilding needed."
+                    ),
+                }
             )
             return existing
 
@@ -142,9 +206,22 @@ class NotionAgent:
         report.decisions.append(
             f"No capability `{step.capability}` in memory; synthesizing one from primitives."
         )
+        emit(
+            {
+                "type": "synthesize",
+                "capability": step.capability,
+                "text": "I don't have a skill for this yet — building one from scratch…",
+            }
+        )
         try:
             spec, attempts = self.capabilities.synthesize(request, run_id=report.run_id)
         except CapabilitySynthesisError as exc:
+            emit(
+                {
+                    "type": "synthesis_failed",
+                    "text": "I tried building a skill for this but couldn't get it working safely.",
+                }
+            )
             self._report_synthesis_failure(report, step, str(exc))
             return None
         report.synthesized_capabilities.append(spec.name)
@@ -154,12 +231,30 @@ class NotionAgent:
             f"Synthesized and registered capability `{spec.name}` "
             f"({len(spec.recipe)} ops, {attempts} attempt(s))."
         )
+        emit(
+            {
+                "type": "synthesized",
+                "capability": spec.name,
+                "ops": len(spec.recipe),
+                "attempts": attempts,
+                "text": (
+                    f"Built a new skill ({len(spec.recipe)} steps) and saved it — "
+                    "next time I'll just reuse it."
+                ),
+            }
+        )
         return spec
 
     def _execute_capability(
-        self, recipe: list[dict[str, Any]], fields: dict[str, Any], report: ExecutionReport
+        self,
+        recipe: list[dict[str, Any]],
+        fields: dict[str, Any],
+        report: ExecutionReport,
+        emit: EventSink | None = None,
     ) -> None:
-        ctx = OpContext(notion=self.notion, memory=self.memory, report=report, inputs=fields)
+        ctx = OpContext(
+            notion=self.notion, memory=self.memory, report=report, inputs=fields, on_event=emit
+        )
         capability = report.synthesized_capabilities[-1:] or report.reused_capabilities[-1:]
         name = capability[0] if capability else "capability"
         try:
@@ -169,6 +264,45 @@ class NotionAgent:
             # The failing op already appended a structured failed step in the report.
             self.memory.record_capability_use(name, False, self.notion.last_latency_ms)
 
+    def _handle_generic(
+        self,
+        report: ExecutionReport,
+        step: PlanStep,
+        instruction: str,
+        emit: EventSink,
+    ) -> None:
+        # Falls back to the canned unsupported message in heuristic mode or if the chat call fails.
+        llm = self.planner.llm
+        if llm is not None:
+            try:
+                reply = llm.complete_chat(instruction, system=_CHAT_SYSTEM).strip()
+                if not reply:
+                    raise ValueError("LLM returned an empty chat reply")
+            except Exception as exc:  # noqa: BLE001 - fall back to the canned reply
+                report.decisions.append(
+                    f"Chat reply failed; falling back to the canned unsupported message: {exc}"
+                )
+            else:
+                report.steps.append(
+                    StepReport(
+                        index=1,
+                        name="Reply conversationally",
+                        capability=step.capability,
+                        status=StepStatus.SUCCESS,
+                        inputs=step.inputs,
+                        output={"summary": reply, "reply": reply},
+                        ended_at=datetime.now(timezone.utc),
+                    )
+                )
+                report.decisions.append(
+                    "Instruction didn't match a Notion workflow; replied conversationally instead."
+                )
+                emit({"type": "chat", "text": reply})
+                return
+
+        emit({"type": "unsupported", "text": "I'm not sure how to do that one yet."})
+        self._report_unsupported(report, step)
+
     def _report_unsupported(self, report: ExecutionReport, step: PlanStep) -> None:
         report.steps.append(
             StepReport(
@@ -177,7 +311,13 @@ class NotionAgent:
                 capability=step.capability,
                 status=StepStatus.SUCCESS,
                 inputs=step.inputs,
-                output={"summary": "Instruction did not match a supported demo workflow."},
+                output={
+                    "summary": (
+                        "I don't have a workflow for that yet. I can create a task, "
+                        "build a triage report, or clean up stale tasks — try asking for "
+                        "one of those."
+                    )
+                },
                 ended_at=datetime.now(timezone.utc),
             )
         )

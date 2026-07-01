@@ -3,144 +3,153 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Watermelon Notion Agent - Observability Console</title>
+    <title>Watermelon Notion Agent</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <div id="loadbar" class="loadbar" hidden></div>
 
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true"></span>
-        <div>
-          <h1>Watermelon Notion Agent</h1>
-          <p>Autonomous agent observability console</p>
+    <div id="app" class="app">
+      <!-- ============================ SIDEBAR ============================ -->
+      <aside class="sidebar">
+        <div class="side-brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div>
+            <h1>Watermelon</h1>
+            <p>Notion agent</p>
+          </div>
         </div>
-      </div>
-      <div class="topbar-right">
-        <div id="configChips" class="chips chips-config"></div>
-        <div class="top-actions">
-          <button id="refreshBtn" class="btn ghost" type="button">Refresh</button>
-          <button id="bootstrapBtn" class="btn" type="button">Bootstrap</button>
-        </div>
-      </div>
-    </header>
 
-    <main class="shell">
-      <div id="errorBanner" class="banner" hidden></div>
+        <button id="newChatBtn" class="btn primary new-chat" type="button">
+          <span>＋</span> New chat
+        </button>
+        <a id="boardLink" class="btn ghost new-chat" href="/board">
+          <span>📋</span> Run board
+        </a>
 
-      <section class="command reveal" style="--i: 0">
-        <div class="command-row">
-          <input
-            id="instruction"
-            type="text"
-            autocomplete="off"
-            spellcheck="false"
-            placeholder="Type a natural-language instruction for the agent..."
-            value="Find all open tasks without an owner, group them by priority and area, and create a weekly triage report."
-          />
-          <button id="runBtn" class="btn primary" type="button">Run instruction</button>
+        <div class="side-section-label">History</div>
+        <div id="history" class="history"></div>
+
+        <div class="side-footer">
+          <div id="configChips" class="chips chips-config"></div>
+          <button id="bootstrapBtn" class="btn ghost full" type="button">Set up workspace</button>
         </div>
-        <div class="command-meta">
+      </aside>
+
+      <!-- ============================= CHAT ============================== -->
+      <main class="center">
+        <header class="center-head">
+          <div class="center-title">
+            <span id="threadTitle">New chat</span>
+            <span id="threadSub" class="center-sub"></span>
+          </div>
+          <div class="center-actions">
+            <button id="refreshBtn" class="btn ghost" type="button">Refresh</button>
+            <button id="inspectorToggle" class="btn ghost" type="button" title="Toggle details">
+              🔬 Details
+            </button>
+          </div>
+        </header>
+
+        <div id="errorBanner" class="banner" hidden></div>
+
+        <div id="chatThread" class="chat-thread"></div>
+
+        <div class="composer">
           <div id="demoChips" class="chips"></div>
-          <div id="statusLine" class="status-line" role="status"></div>
+          <div class="composer-row">
+            <input
+              id="instruction"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Tell the agent what to do… e.g. create a high-priority bug task for the login timeout"
+            />
+            <button id="runBtn" class="btn primary" type="button">Send</button>
+          </div>
         </div>
-      </section>
+      </main>
 
-      <section id="kpis" class="kpis reveal" style="--i: 1"></section>
+      <!-- =========================== INSPECTOR ========================== -->
+      <aside id="inspector" class="inspector">
+        <header class="insp-head">
+          <h2>Under the hood</h2>
+          <button id="inspectorClose" class="icon-btn" type="button" title="Hide">✕</button>
+        </header>
 
-      <section class="panel reveal" style="--i: 2">
-        <div class="panel-head">
-          <div class="panel-title">
-            <h2>Assignment evidence</h2>
-            <span class="panel-sub">Mapped directly to the Watermelon criteria</span>
-          </div>
-          <span id="evidenceMeta" class="tag"></span>
+        <div class="insp-body">
+          <section id="kpis" class="kpis"></section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <div class="panel-title"><h2>Result detail</h2><span class="panel-sub">Selected run</span></div>
+              <span id="reasoningMeta" class="tag mono"></span>
+            </div>
+            <div id="reasoning" class="stack"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <div class="panel-title"><h2>Execution trace</h2><span class="panel-sub">Recipe ops, cost, timing</span></div>
+              <span id="traceMeta" class="tag mono"></span>
+            </div>
+            <div id="trace" class="trace"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <div class="panel-title"><h2>Learning signal</h2><span class="panel-sub">Cost per task class over time</span></div>
+              <span id="learningMeta" class="tag"></span>
+            </div>
+            <div id="learning" class="learning"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <div class="panel-title"><h2>Capability registry</h2></div>
+              <div id="capFilter" class="seg" role="tablist"></div>
+            </div>
+            <div id="capabilities" class="stack"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <div class="panel-title"><h2>Learned memory</h2></div>
+              <span id="memoryCount" class="tag"></span>
+            </div>
+            <div id="memory" class="stack"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <div class="panel-title"><h2>Synthesis attempts</h2><span class="panel-sub">Generate · test · repair</span></div>
+              <span id="attemptCount" class="tag"></span>
+            </div>
+            <div id="attempts" class="stack"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <div class="panel-title"><h2>Assignment evidence</h2></div>
+              <span id="evidenceMeta" class="tag"></span>
+            </div>
+            <div id="assignmentEvidence" class="evidence-grid"></div>
+          </section>
+
+          <section class="panel">
+            <details id="rawWrap">
+              <summary class="panel-head as-summary">
+                <div class="panel-title"><h2>Latest report</h2><span class="panel-sub">Raw markdown</span></div>
+                <span id="reportMeta" class="tag mono"></span>
+              </summary>
+              <pre id="rawReport">No report yet.</pre>
+            </details>
+          </section>
         </div>
-        <div id="assignmentEvidence" class="evidence-grid"></div>
-      </section>
+      </aside>
+    </div>
 
-      <section class="panel reveal" style="--i: 3">
-        <div class="panel-head">
-          <div class="panel-title">
-            <h2>Learning signal</h2>
-            <span class="panel-sub">API calls and synthesis cost per task class, first run to latest</span>
-          </div>
-          <span id="learningMeta" class="tag"></span>
-        </div>
-        <div id="learning" class="learning"></div>
-      </section>
-
-      <div class="grid">
-        <section class="panel col-wide reveal" style="--i: 4">
-          <div class="panel-head">
-            <div class="panel-title"><h2>Run timeline</h2></div>
-            <span id="runCount" class="tag"></span>
-          </div>
-          <div id="runs" class="table-wrap"></div>
-        </section>
-
-        <section class="panel col-narrow reveal" style="--i: 5">
-          <div class="panel-head">
-            <div class="panel-title">
-              <h2>Agent reasoning</h2>
-              <span class="panel-sub">Latest run</span>
-            </div>
-            <span id="reasoningMeta" class="tag mono"></span>
-          </div>
-          <div id="reasoning" class="stack"></div>
-        </section>
-
-        <section class="panel col-wide reveal" style="--i: 6">
-          <div class="panel-head">
-            <div class="panel-title">
-              <h2>Execution trace</h2>
-              <span class="panel-sub">Recipe ops, status, cost and timing per step</span>
-            </div>
-            <span id="traceMeta" class="tag mono"></span>
-          </div>
-          <div id="trace" class="trace"></div>
-        </section>
-
-        <section class="panel col-narrow reveal" style="--i: 7">
-          <div class="panel-head">
-            <div class="panel-title"><h2>Learned memory</h2></div>
-            <span id="memoryCount" class="tag"></span>
-          </div>
-          <div id="memory" class="stack"></div>
-        </section>
-
-        <section class="panel col-wide reveal" style="--i: 8">
-          <div class="panel-head">
-            <div class="panel-title"><h2>Capability registry</h2></div>
-            <div id="capFilter" class="seg" role="tablist"></div>
-          </div>
-          <div id="capabilities" class="stack"></div>
-        </section>
-
-        <section class="panel col-narrow reveal" style="--i: 9">
-          <div class="panel-head">
-            <div class="panel-title">
-              <h2>Synthesis attempts</h2>
-              <span class="panel-sub">Generate, test, repair</span>
-            </div>
-            <span id="attemptCount" class="tag"></span>
-          </div>
-          <div id="attempts" class="stack"></div>
-        </section>
-      </div>
-
-      <section class="panel reveal" style="--i: 10">
-        <details id="rawWrap">
-          <summary class="panel-head as-summary">
-            <div class="panel-title"><h2>Latest report</h2><span class="panel-sub">Raw markdown</span></div>
-            <span id="reportMeta" class="tag mono"></span>
-          </summary>
-          <pre id="rawReport">No report yet.</pre>
-        </details>
-      </section>
-    </main>
-
+    <script src="/shared.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>
