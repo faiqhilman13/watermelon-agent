@@ -68,23 +68,6 @@ class LLMProvider(Protocol):
 _CHAT_TEMPERATURE = 0.7
 
 
-class HeuristicProvider:
-    """No-network provider. Capability synthesis uses HeuristicSynthesizer instead
-    of calling this, so it only needs to satisfy the protocol."""
-
-    def complete_json(self, prompt: str, *, system: str) -> dict[str, Any]:
-        raise RuntimeError(
-            "HeuristicProvider cannot complete LLM calls. Set LLM_PROVIDER=openrouter|openai|"
-            "anthropic with an API key to use LLM-driven synthesis."
-        )
-
-    def complete_chat(self, message: str, *, system: str) -> str:
-        raise RuntimeError(
-            "HeuristicProvider cannot chat. Set LLM_PROVIDER=openrouter|openai|anthropic "
-            "with an API key to enable conversational replies."
-        )
-
-
 class OpenAICompatibleProvider:
     """Chat-completions provider for any OpenAI-compatible endpoint (OpenAI, OpenRouter)."""
 
@@ -200,10 +183,60 @@ class AnthropicCompatibleProvider:
         return str(response.json()["content"][0]["text"]).strip()
 
 
+class DeepSeekHttpProvider(OpenAICompatibleProvider):
+    """DeepSeek's OpenAI-compatible chat completions endpoint (used by `doctor`)."""
+
+    def __init__(self, api_key: str, model: str = "deepseek-chat") -> None:
+        super().__init__(api_key, model, base_url="https://api.deepseek.com/chat/completions")
+
+
+def build_agent_model(settings: Settings):
+    """Build the PydanticAI model that drives the agent tool-loop.
+
+    Resolves in priority order:
+      * ``DEEPSEEK_API_KEY``                       -> DeepSeek direct.
+      * ``LLM_PROVIDER=openrouter`` + key          -> OpenRouter (defaults to a
+        DeepSeek model) so an existing OpenRouter->DeepSeek setup drives the loop.
+      * ``LLM_PROVIDER=openai`` + key              -> OpenAI-compatible.
+    Returns ``None`` (offline heuristic ``FunctionModel``) when no key is set.
+    pydantic-ai is imported lazily so this module stays importable without it.
+    """
+    provider = settings.llm_provider.lower()
+    if settings.deepseek_api_key:
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.deepseek import DeepSeekProvider
+
+        return OpenAIChatModel(
+            settings.llm_model or "deepseek-chat",
+            provider=DeepSeekProvider(api_key=settings.deepseek_api_key),
+        )
+    if provider == "openrouter" and settings.openrouter_api_key:
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
+        return OpenAIChatModel(
+            settings.llm_model or "deepseek/deepseek-v4-flash",
+            provider=OpenAIProvider(
+                base_url="https://openrouter.ai/api/v1", api_key=settings.openrouter_api_key
+            ),
+        )
+    if provider == "openai" and settings.openai_api_key:
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
+        return OpenAIChatModel(
+            settings.llm_model or "gpt-4.1-mini",
+            provider=OpenAIProvider(api_key=settings.openai_api_key),
+        )
+    return None
+
+
 def build_llm_provider(settings: Settings) -> LLMProvider:
     provider = settings.llm_provider.lower()
-    if provider in {"heuristic", "none", "local"}:
-        return HeuristicProvider()
+    if provider == "deepseek":
+        if not settings.deepseek_api_key:
+            raise RuntimeError("LLM_PROVIDER=deepseek requires DEEPSEEK_API_KEY")
+        return DeepSeekHttpProvider(settings.deepseek_api_key, settings.llm_model or "deepseek-chat")
     if provider == "openrouter":
         if not settings.openrouter_api_key:
             raise RuntimeError("LLM_PROVIDER=openrouter requires OPENROUTER_API_KEY")

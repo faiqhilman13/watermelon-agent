@@ -15,7 +15,8 @@ def test_dashboard_state_reads_memory_layers(tmp_path: Path) -> None:
     assert state["sandbox"] == {}
     assert state["recentRuns"] == []
     assert state["latestReport"] is None
-    assert any(
-        capability["name"] == "notion.query_data_source" for capability in state["capabilities"]
-    )
-    assert set(state["metrics"]) == {"create_task", "triage_report", "stale_backlog_review"}
+    primitive_names = {capability["name"] for capability in state["capabilities"]}
+    assert {"load_sandbox", "query_tasks", "create_task"} <= primitive_names
+    assert all(capability["synthesized"] == 0 for capability in state["capabilities"])
+    # Metric classes are now derived from runs that actually happened; empty DB -> none.
+    assert state["metrics"] == {}

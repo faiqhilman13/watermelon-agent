@@ -22,55 +22,59 @@ Capabilities are stored as recipes, so reusing one means *re-executing* it, not
 re-deriving it. The schema is stored as a constraint, so later runs *skip*
 rediscovering it. Historical evidence stays separate from reusable know-how.
 
-## How capability synthesis works
+## How the tool loop and skill authoring work
 
-The agent ships with only generic primitive ops (`recipes.OP_CATALOG`:
-load/query/normalize/filter/group/create/update/validate). It has **no
-hard-coded domain operation** — triage, bulk update, etc. exist only as recipes
-synthesized at runtime and run by one generic interpreter (`execute_recipe`).
+The agent is a **PydanticAI tool loop** (`agent.NotionAgent.run`). DeepSeek — or
+the offline `FunctionModel` driver when no key is set — is given base tools that
+wrap the generic primitive ops (`recipes.OP_CATALOG`:
+load/query/normalize/filter/group/create/update/validate). The model calls tools,
+observes results, and continues until the request is done. There is **no fixed
+goal taxonomy and no hard-coded domain operation**; a request is satisfied either
+by the model composing base tools in the loop, or by reusing a self-authored skill.
 
-On a capability gap the registry runs **generate → test → register**:
+When a multi-step pattern recurs, the model calls `create_skill(name, description,
+recipe)` and the registry runs **validate → dry-run → register**:
 
-1. **Generate** — a `Synthesizer` proposes a recipe composed from the catalog.
-   `LLMSynthesizer` (the real path; `LLM_PROVIDER=openrouter|openai|anthropic`
-   + key) hands the model the op catalog and the learned schema and asks for a JSON recipe.
-   `HeuristicSynthesizer` is a deterministic offline fallback (default) so the
-   system runs with no key.
-2. **Test** — `validate_recipe` checks structure and data dependencies, then
-   **dry-runs** the recipe through the real op handlers against a stub client (no
-   network, no writes) and asserts it produces the requested target.
+1. **Validate** — `validate_recipe` checks structure and data dependencies (every
+   op's inputs are produced by an earlier op).
+2. **Dry-run** — it executes the recipe through the real op handlers against a stub
+   client (no network, no writes) and asserts it produces the requested target.
 3. **Register / repair** — a valid recipe is persisted to capability memory and
-   reused thereafter. An invalid one is fed back to the synthesizer as the error
-   to fix, up to N attempts; after N the failure and attempted recipes are
-   reported rather than silently failing.
+   exposed as a `skill__<name>` tool on later runs. An invalid one is handed back
+   to the model via `ModelRetry` with the reason, so it can fix and call again.
+
+Base tools (direct one-op-at-a-time calls) and skills (a stored op sequence run by
+`execute_recipe`) go through the **same** single execution primitive
+(`recipes.run_one_op`), so both produce identical step reports and metrics.
 
 ## Learning signal: run N vs run 1
 
 Two measurable signals, both visible in reports and `reports compare`:
 
-- **Synthesis cost.** First exposure to a task class synthesizes and registers a
-  capability (`synthesis_attempts ≥ 1`). Later runs load the stored recipe and
-  execute it directly (`synthesis_attempts = 0`).
+- **Authoring cost.** First exposure to a workflow has the model orchestrate base
+  tools and author a skill (`synthesis_attempts ≥ 1`, one entry in
+  `synthesized_capabilities`). Later runs call the saved `skill__<name>` in one
+  step (`synthesis_attempts = 0`, the skill in `reused_capabilities`) — fewer LLM
+  turns, no re-derivation.
 - **Live API calls.** `ensure_schema` fetches the data-source schema once and
-  caches it as a constraint; later runs skip the fetch. **Create-task: 2 Notion
-  API calls on run 1 → 1 on run 2.** Triage's schema fetch is likewise elided
-  once learned, so its first-vs-later difference shows up as synthesis cost.
+  caches it as a constraint; later runs skip the fetch. A reused workflow whose
+  recipe includes `ensure_schema` therefore makes strictly fewer Notion API calls
+  than its first run (proven in `tests/test_agent.py::test_skill_is_reused_next_run_and_drops_cost`).
 
-So on run N the agent composes nothing, makes fewer Notion calls, and executes a
-recipe it learned earlier — versus reasoning a recipe from scratch and
-discovering the schema on run 1.
+So on run N the agent re-derives nothing and makes fewer Notion calls, versus
+composing tools from scratch and discovering the schema on run 1.
 
 ## Honest scope (what's real, what I'd build next)
 
-Real and tested: two-layer persistent memory, recipe synthesis with dry-run
-validation + a repair loop, recipe reuse, partial-failure handling, structured
-reports, LLM-backed structured planning, a readiness `doctor`, and rollback for
-bulk-update partial failures. The OpenRouter/DeepSeek path is wired end to end
-and turns on with `LLM_PROVIDER=openrouter`; the default heuristic composer
-exercises the identical validate/execute pipeline so everything is runnable and
+Real and tested: an autonomous PydanticAI tool loop, two-layer persistent memory,
+runtime skill authoring with dry-run validation + a `ModelRetry` repair loop, skill
+reuse across runs, partial-failure handling with rollback, structured reports, and
+a readiness `doctor`. DeepSeek drives the loop live (`DEEPSEEK_API_KEY`, or
+OpenRouter/OpenAI-compatible); the offline `FunctionModel` driver exercises the
+identical tool loop and validate/execute pipeline, so everything is runnable and
 tested offline.
 
-Deliberately bounded: the planner maps instructions into the supported demo goal
-types, with keyword classification as fallback. Next I would extend synthesis
-beyond composing catalog primitives to generating and sandbox-testing new Python
-ops for genuinely novel Notion operations.
+Deliberately bounded: skills compose the fixed catalog of primitive ops (a safe,
+deterministic vocabulary). The next step is a guarded codegen tier — letting the
+agent author genuinely new ops (real code) behind an AST allowlist and sandboxed
+execution — for Notion operations the primitives can't yet express.

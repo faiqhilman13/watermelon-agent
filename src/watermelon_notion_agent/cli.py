@@ -7,12 +7,11 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from .agent import NotionAgent
+from .agent import build_agent
 from .config import Settings
 from .llm import build_llm_provider
 from .memory import MemoryStore
 from .notion import NotionClient, NotionApiError
-from .synthesis import build_synthesizer
 from .ui import run_dashboard
 
 
@@ -32,26 +31,6 @@ def _settings() -> Settings:
 
 def _memory(settings: Settings) -> MemoryStore:
     return MemoryStore(settings.memory_db_path)
-
-
-def _agent(settings: Settings, memory: MemoryStore) -> NotionAgent:
-    settings.require_notion()
-    notion = NotionClient(
-        settings.notion_token or "",
-        notion_version=settings.notion_version,
-        base_url=settings.notion_api_base,
-    )
-    planner_llm = None
-    if settings.llm_provider.lower() not in {"heuristic", "none", "local"}:
-        planner_llm = build_llm_provider(settings)
-    return NotionAgent(
-        memory=memory,
-        notion=notion,
-        reports_dir=settings.reports_dir,
-        synthesizer=build_synthesizer(settings),
-        planner_llm=planner_llm,
-        synthesis_max_attempts=settings.synthesis_max_attempts,
-    )
 
 
 @app.command()
@@ -86,23 +65,41 @@ def doctor(
         memory.close()
 
     provider = settings.llm_provider.lower()
-    llm_key_ok = (
-        provider in {"heuristic", "none", "local"}
-        or (provider == "openrouter" and bool(settings.openrouter_api_key))
-        or (provider == "openai" and bool(settings.openai_api_key))
-        or (provider == "anthropic" and bool(settings.anthropic_api_key))
-    )
-    add("LLM config", llm_key_ok, provider if llm_key_ok else f"{provider} key missing")
-    if check_llm and llm_key_ok and provider not in {"heuristic", "none", "local"}:
-        try:
-            llm = build_llm_provider(settings)
-            llm.complete_json(
-                'Return exactly {"ok": true} as JSON.',
-                system="Return compact JSON only.",
+    if provider == "deepseek":
+        if settings.deepseek_api_key:
+            add("LLM config", True, f"deepseek live ({settings.llm_model or 'deepseek-chat'})")
+            if check_llm:
+                try:
+                    build_llm_provider(settings).complete_json(
+                        'Return exactly {"ok": true} as JSON.',
+                        system="Return compact JSON only.",
+                    )
+                    add("LLM request", True, settings.llm_model or "deepseek-chat")
+                except Exception as exc:  # noqa: BLE001
+                    add("LLM request", False, str(exc))
+        else:
+            add(
+                "LLM config",
+                True,
+                "offline heuristic mode (set DEEPSEEK_API_KEY for live DeepSeek)",
             )
-            add("LLM request", True, settings.llm_model or provider)
-        except Exception as exc:  # noqa: BLE001
-            add("LLM request", False, str(exc))
+    else:
+        llm_key_ok = (
+            provider in {"heuristic", "none", "local"}
+            or (provider == "openrouter" and bool(settings.openrouter_api_key))
+            or (provider == "openai" and bool(settings.openai_api_key))
+            or (provider == "anthropic" and bool(settings.anthropic_api_key))
+        )
+        add("LLM config", llm_key_ok, provider if llm_key_ok else f"{provider} key missing")
+        if check_llm and llm_key_ok and provider not in {"heuristic", "none", "local"}:
+            try:
+                build_llm_provider(settings).complete_json(
+                    'Return exactly {"ok": true} as JSON.',
+                    system="Return compact JSON only.",
+                )
+                add("LLM request", True, settings.llm_model or provider)
+            except Exception as exc:  # noqa: BLE001
+                add("LLM request", False, str(exc))
 
     if check_notion and token_ok and parent_ok:
         notion = NotionClient(
@@ -137,7 +134,7 @@ def bootstrap(
     """Create or verify the Notion sandbox."""
     settings = _settings()
     memory = _memory(settings)
-    agent = _agent(settings, memory)
+    agent = build_agent(settings, memory)
     try:
         result = agent.bootstrap(
             settings.notion_parent_page_id or "", seed_demo_data=seed_demo_data
@@ -157,7 +154,7 @@ def run(
     text = " ".join(instruction)
     settings = _settings()
     memory = _memory(settings)
-    agent = _agent(settings, memory)
+    agent = build_agent(settings, memory)
     try:
         report = agent.run(text)
     finally:

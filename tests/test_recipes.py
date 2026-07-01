@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from watermelon_notion_agent.models import ExecutionReport, GoalType, StepStatus
+from watermelon_notion_agent.models import ExecutionReport, StepStatus
 from watermelon_notion_agent.recipes import (
     OpContext,
     RecipeError,
@@ -12,7 +12,7 @@ from watermelon_notion_agent.recipes import (
 
 
 def _report() -> ExecutionReport:
-    return ExecutionReport(instruction="t", goal_type=GoalType.TRIAGE_REPORT)
+    return ExecutionReport(instruction="t", goal_type="triage_report")
 
 
 def test_validate_recipe_accepts_a_well_formed_recipe() -> None:

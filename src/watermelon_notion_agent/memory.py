@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import CapabilitySpec, CapabilityStatus, ExecutionReport
+from .recipes import OP_CATALOG
 
 
 def _now() -> str:
@@ -27,7 +28,10 @@ class MemoryStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
+        # PydanticAI executes sync tools on a worker thread, so the connection is
+        # touched from a different thread than the one that created it. Tool calls
+        # within a run are sequential, so cross-thread use is safe here.
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.migrate()
         self.seed_primitives()
@@ -132,42 +136,25 @@ class MemoryStore:
             self.conn.execute(f"alter table {table} add column {column} {ddl}")
 
     def seed_primitives(self) -> None:
-        primitives = [
-            ("notion.search", "Search the Notion workspace.", [{"op": "search"}]),
-            (
-                "notion.retrieve_data_source",
-                "Retrieve a Notion data source schema.",
-                [{"op": "retrieve_data_source"}],
-            ),
-            (
-                "notion.query_data_source",
-                "Query a Notion data source.",
-                [{"op": "query_data_source"}],
-            ),
-            ("notion.create_page", "Create a Notion page.", [{"op": "create_page"}]),
-            ("notion.update_page", "Update a Notion page.", [{"op": "update_page"}]),
-            (
-                "notion.append_block_children",
-                "Append blocks to a Notion page or block.",
-                [{"op": "append_blocks"}],
-            ),
-            (
-                "notion.create_database",
-                "Create a Notion database with an initial data source.",
-                [{"op": "create_database"}],
-            ),
-        ]
-        for name, description, recipe in primitives:
-            if not self.get_capability(name):
-                self.upsert_capability(
-                    CapabilitySpec(
-                        name=name,
-                        description=description,
-                        recipe=recipe,
-                        status=CapabilityStatus.PRIMITIVE,
-                        synthesized=False,
-                    )
+        """Seed the real primitive ops the synthesizer composes from.
+
+        Every entry in ``recipes.OP_CATALOG`` is a genuine, executable primitive.
+        Seeding them as PRIMITIVE capabilities means ``capabilities list`` shows the
+        actual building-block vocabulary before any run, and each synthesized domain
+        capability is visibly a composition of exactly these ops.
+        """
+        for spec in OP_CATALOG.values():
+            if self.get_capability(spec.name):
+                continue
+            self.upsert_capability(
+                CapabilitySpec(
+                    name=spec.name,
+                    description=spec.description,
+                    recipe=[{"op": spec.name}],
+                    status=CapabilityStatus.PRIMITIVE,
+                    synthesized=False,
                 )
+            )
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         row = self.conn.execute("select value_json from settings where key = ?", (key,)).fetchone()
@@ -261,6 +248,13 @@ class MemoryStore:
             ),
         )
         self.conn.commit()
+
+    def count_capability_attempts(self, capability_name: str) -> int:
+        row = self.conn.execute(
+            "select count(*) as n from capability_attempts where capability_name = ?",
+            (capability_name,),
+        ).fetchone()
+        return int(row["n"]) if row else 0
 
     def record_capability_attempt(
         self,
@@ -356,7 +350,7 @@ class MemoryStore:
             (
                 report.run_id,
                 report.instruction,
-                report.goal_type.value,
+                report.goal_type,
                 report.started_at.isoformat(),
                 report.ended_at.isoformat() if report.ended_at else None,
                 int(report.success),
@@ -398,7 +392,7 @@ class MemoryStore:
             """,
             (
                 report.run_id,
-                report.goal_type.value,
+                report.goal_type,
                 report.api_calls,
                 report.duration_ms,
                 report.planner_retries,
@@ -438,6 +432,24 @@ class MemoryStore:
             (limit,),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def distinct_task_classes(self, limit: int = 12) -> list[str]:
+        """Task classes seen in metrics, most-recently-active first.
+
+        Replaces the old hard-coded {create_task, triage_report, stale_backlog_review}
+        list now that runs are classified by what the agent actually did.
+        """
+        rows = self.conn.execute(
+            """
+            select task_class, max(created_at) as last_seen
+            from metrics
+            group by task_class
+            order by last_seen desc
+            limit ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [row["task_class"] for row in rows]
 
     def metrics_for(self, task_class: str, limit: int = 10) -> list[dict[str, Any]]:
         rows = self.conn.execute(

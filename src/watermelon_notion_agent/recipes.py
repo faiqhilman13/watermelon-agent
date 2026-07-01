@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from . import payloads
-from .models import ExecutionReport, GoalType, StepReport, StepStatus
+from .models import ExecutionReport, StepReport, StepStatus
 
 
 class RecipeError(RuntimeError):
@@ -210,6 +210,13 @@ class OpContext:
     scratch: dict[str, Any] = field(default_factory=dict)
     dry_run: bool = False
     on_event: Callable[[dict[str, Any]], None] | None = None
+    step_counter: int = 0
+
+    def next_index(self) -> int:
+        """Monotonic StepReport index shared across all ops in a run (direct
+        tool calls and skill recipes alike)."""
+        self.step_counter += 1
+        return self.step_counter
 
     def emit(self, payload: dict[str, Any]) -> None:
         """Push a live progress event to a listener (e.g. the chat UI stream)."""
@@ -499,7 +506,7 @@ def validate_recipe(recipe: list[dict[str, Any]], *, target: str | None = None) 
     dry_ctx = OpContext(
         notion=_DryNotion(),
         memory=None,
-        report=ExecutionReport(instruction="<dry-run>", goal_type=GoalType.GENERIC),
+        report=ExecutionReport(instruction="<dry-run>", goal_type="dry-run"),
         inputs={},
         dry_run=True,
     )
@@ -536,60 +543,72 @@ def friendly_op(op_name: str) -> str:
     return FRIENDLY_OP_LABELS.get(op_name, op_name.replace("_", " ").capitalize())
 
 
-def execute_recipe(recipe: list[dict[str, Any]], ctx: OpContext) -> None:
-    """Run a recipe, appending one StepReport per op. Stops on the first failure
-    and re-raises so the caller can record a partial-failure report."""
-    for index, op in enumerate(recipe, start=1):
-        before_calls = ctx.notion.call_count
-        label = friendly_op(op["op"])
-        ctx.emit({"type": "step_start", "index": index, "op": op["op"], "text": label})
-        step = StepReport(
-            index=index,
-            name=_op_label(op),
-            capability=op["op"],
-            status=StepStatus.PENDING,
-            inputs={k: v for k, v in op.items() if k != "op"},
+def run_one_op(ctx: OpContext, op: dict[str, Any]) -> StepReport:
+    """Execute a single primitive op against the shared context, appending one
+    StepReport (index drawn from the run-global counter). Raises on failure after
+    recording the failed step.
+
+    This is the single execution primitive shared by direct base-tool calls (one
+    op at a time, driven by the LLM loop) and by ``execute_recipe`` (a stored
+    skill's op sequence), so both paths produce identical StepReports and metrics.
+    """
+    index = ctx.next_index()
+    before_calls = ctx.notion.call_count
+    label = friendly_op(op["op"])
+    ctx.emit({"type": "step_start", "index": index, "op": op["op"], "text": label})
+    step = StepReport(
+        index=index,
+        name=_op_label(op),
+        capability=op["op"],
+        status=StepStatus.PENDING,
+        inputs={k: v for k, v in op.items() if k != "op"},
+    )
+    try:
+        step.output = OP_HANDLERS[op["op"]](ctx, op)
+        step.status = StepStatus.SUCCESS
+    except Exception as exc:
+        step.status = StepStatus.FAILED
+        step.error = str(exc)
+        step.recovery_action = (
+            "Stopped execution and returned a structured partial-failure report "
+            "instead of a half-complete result."
         )
-        try:
-            step.output = OP_HANDLERS[op["op"]](ctx, op)
-            step.status = StepStatus.SUCCESS
-        except Exception as exc:
-            step.status = StepStatus.FAILED
-            step.error = str(exc)
-            step.recovery_action = (
-                "Stopped execution and returned a structured partial-failure report "
-                "instead of a half-complete result."
-            )
-            step.api_calls = ctx.notion.call_count - before_calls
-            step.ended_at = datetime.now(timezone.utc)
-            ctx.report.steps.append(step)
-            ctx.report.validation_failures += 1
-            ctx.emit(
-                {
-                    "type": "step_end",
-                    "index": index,
-                    "op": op["op"],
-                    "status": "failed",
-                    "api_calls": step.api_calls,
-                    "text": label,
-                }
-            )
-            raise
         step.api_calls = ctx.notion.call_count - before_calls
         step.ended_at = datetime.now(timezone.utc)
         ctx.report.steps.append(step)
-        done_text = label
-        if op["op"] == "ensure_schema" and isinstance(step.output, dict) and step.output.get(
-            "reused"
-        ):
-            done_text = "Reused what I already learned about your tasks (no extra calls)"
+        ctx.report.validation_failures += 1
         ctx.emit(
             {
                 "type": "step_end",
                 "index": index,
                 "op": op["op"],
-                "status": "success",
+                "status": "failed",
                 "api_calls": step.api_calls,
-                "text": done_text,
+                "text": label,
             }
         )
+        raise
+    step.api_calls = ctx.notion.call_count - before_calls
+    step.ended_at = datetime.now(timezone.utc)
+    ctx.report.steps.append(step)
+    done_text = label
+    if op["op"] == "ensure_schema" and isinstance(step.output, dict) and step.output.get("reused"):
+        done_text = "Reused what I already learned about your tasks (no extra calls)"
+    ctx.emit(
+        {
+            "type": "step_end",
+            "index": index,
+            "op": op["op"],
+            "status": "success",
+            "api_calls": step.api_calls,
+            "text": done_text,
+        }
+    )
+    return step
+
+
+def execute_recipe(recipe: list[dict[str, Any]], ctx: OpContext) -> None:
+    """Run a stored skill's recipe, one StepReport per op. Stops on the first
+    failure and re-raises so the caller can record a partial-failure report."""
+    for op in recipe:
+        run_one_op(ctx, op)

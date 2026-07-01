@@ -12,18 +12,10 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class GoalType(StrEnum):
-    CREATE_TASK = "create_task"
-    TRIAGE_REPORT = "triage_report"
-    STALE_BACKLOG_REVIEW = "stale_backlog_review"
-    GENERIC = "generic"
-
-
 class StepStatus(StrEnum):
     PENDING = "pending"
     SUCCESS = "success"
     FAILED = "failed"
-    SKIPPED = "skipped"
     SYNTHESIZED = "synthesized"
 
 
@@ -31,32 +23,6 @@ class CapabilityStatus(StrEnum):
     PRIMITIVE = "primitive"
     ACTIVE = "active"
     FAILED = "failed"
-
-
-class AgentGoal(BaseModel):
-    goal_type: GoalType
-    confidence: float = 0.0
-    fields: dict[str, Any] = Field(default_factory=dict)
-    rationale: str = ""
-
-
-class PlanStep(BaseModel):
-    name: str
-    capability: str
-    inputs: dict[str, Any] = Field(default_factory=dict)
-    requires_synthesis: bool = False
-    description: str = ""
-    target: str | None = None
-    input_schema: dict[str, Any] = Field(default_factory=dict)
-
-
-class AgentPlan(BaseModel):
-    goal: AgentGoal
-    steps: list[PlanStep]
-    uses_memory: bool = False
-    expected_learning: str | None = None
-    planner_source: str = "heuristic"
-    planner_error: str | None = None
 
 
 class StepReport(BaseModel):
@@ -76,7 +42,10 @@ class StepReport(BaseModel):
 class ExecutionReport(BaseModel):
     run_id: str = Field(default_factory=lambda: str(uuid4()))
     instruction: str
-    goal_type: GoalType
+    # Free-form class label for the run (used to group metrics). No longer a fixed
+    # enum: the agent sets it from what it actually did -- a base workflow name, a
+    # reused skill name, or "chat"/"general".
+    goal_type: str = "general"
     success: bool = False
     started_at: datetime = Field(default_factory=utc_now)
     ended_at: datetime | None = None
@@ -106,11 +75,11 @@ class ExecutionReport(BaseModel):
             f"# Execution Report `{self.run_id}`",
             "",
             f"- Instruction: {self.instruction}",
-            f"- Goal type: {self.goal_type.value}",
+            f"- Task class: {self.goal_type}",
             f"- Success: {self.success}",
             f"- API calls: {self.api_calls}",
             f"- Duration ms: {self.duration_ms:.0f}",
-            f"- Capabilities synthesized this run: {self.planner_retries}",
+            f"- Skills created this run: {self.planner_retries}",
             f"- Synthesis attempts: {self.synthesis_attempts}",
             f"- Validation failures: {self.validation_failures}",
             "",

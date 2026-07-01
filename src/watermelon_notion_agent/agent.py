@@ -1,47 +1,35 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from collections.abc import Callable
+from pydantic_ai import Agent
+from pydantic_ai.models.function import FunctionModel
 
 from . import payloads
-from .capabilities import CapabilityRegistry, CapabilitySynthesisError
-from .llm import LLMProvider
+from .capabilities import CapabilityRegistry
+from .config import Settings
+from .llm import build_agent_model
 from .memory import MemoryStore
-from .models import ExecutionReport, GoalType, PlanStep, StepReport, StepStatus
+from .models import ExecutionReport, StepReport, StepStatus
 from .notion import NotionClient, extract_initial_data_source_id
-from .planner import Planner
-from .recipes import OpContext, execute_recipe
-from .synthesis import HeuristicSynthesizer, SynthesisRequest, Synthesizer
-
-EventSink = Callable[[dict[str, Any]], None]
-
-# Plain-English names for each goal, used in the chat stream.
-_GOAL_FRIENDLY: dict[GoalType, str] = {
-    GoalType.CREATE_TASK: "create a task",
-    GoalType.TRIAGE_REPORT: "build a triage report",
-    GoalType.STALE_BACKLOG_REVIEW: "clean up stale tasks",
-    GoalType.GENERIC: "help with that",
-}
-
-_CHAT_SYSTEM = (
-    "You are the Watermelon Notion agent, chatting inside a demo console. Reply "
-    "naturally and conversationally, like a normal chat assistant -- greetings, small "
-    "talk, and general questions all deserve a real reply, not a refusal. "
-    "You also have three real Notion capabilities: creating an engineering task, "
-    "building a weekly triage report of unowned open tasks, and finding stale "
-    "low-priority tasks to move to Backlog Review. If the user's request sounds like "
-    "one of those three, briefly say so and ask them to phrase it as an instruction "
-    "(e.g. \"create a task for ...\"). Keep replies short -- a few sentences at most."
+from .recipes import OpContext
+from .tools import (
+    BASE_TOOLS,
+    AgentDeps,
+    build_skill_toolset,
+    build_system_prompt,
+    heuristic_policy,
 )
 
+try:  # bound the loop when a real model is driving it
+    from pydantic_ai.usage import UsageLimits
+except Exception:  # pragma: no cover - import shape guard
+    UsageLimits = None  # type: ignore[assignment]
 
-def _friendly_goal(goal_type: GoalType, confidence: float) -> str:
-    label = _GOAL_FRIENDLY.get(goal_type, goal_type.value.replace("_", " "))
-    suffix = f" (I'm {round(confidence * 100)}% sure.)" if confidence else ""
-    return f"Got it — you want me to {label}.{suffix}"
+EventSink = Callable[[dict[str, Any]], None]
 
 
 class NotionAgent:
@@ -51,19 +39,17 @@ class NotionAgent:
         memory: MemoryStore,
         notion: NotionClient,
         reports_dir: Path,
-        synthesizer: Synthesizer | None = None,
-        planner_llm: LLMProvider | None = None,
-        synthesis_max_attempts: int = 3,
+        model: Any | None = None,
+        max_steps: int = 12,
     ) -> None:
         self.memory = memory
         self.notion = notion
         self.reports_dir = reports_dir
-        self.planner = Planner(memory, planner_llm)
-        self.capabilities = CapabilityRegistry(
-            memory,
-            synthesizer or HeuristicSynthesizer(),
-            max_attempts=synthesis_max_attempts,
-        )
+        self.registry = CapabilityRegistry(memory)
+        # A DeepSeek model when a key is configured, else the offline heuristic driver.
+        self.model = model or FunctionModel(heuristic_policy)
+        self.max_steps = max_steps
+        self.system_prompt = build_system_prompt()
 
     # ------------------------------------------------------------------ #
     # Sandbox bootstrap
@@ -115,7 +101,7 @@ class NotionAgent:
         return {"status": "created", "sandbox": sandbox_config, "seeded_tasks": seeded}
 
     # ------------------------------------------------------------------ #
-    # Instruction execution
+    # Instruction execution — the PydanticAI tool loop
     # ------------------------------------------------------------------ #
     def run(self, instruction: str, on_event: EventSink | None = None) -> ExecutionReport:
         def emit(payload: dict[str, Any]) -> None:
@@ -126,38 +112,58 @@ class NotionAgent:
             except Exception:  # noqa: BLE001 - streaming must never break a run
                 pass
 
+        report = ExecutionReport(instruction=instruction)
+        op_ctx = OpContext(
+            notion=self.notion, memory=self.memory, report=report, inputs={}, on_event=emit
+        )
+        deps = AgentDeps(
+            op_ctx=op_ctx,
+            memory=self.memory,
+            registry=self.registry,
+            report=report,
+            run_id=report.run_id,
+        )
+        agent = Agent(
+            self.model,
+            deps_type=AgentDeps,
+            system_prompt=self.system_prompt,
+            tools=BASE_TOOLS,
+            toolsets=[build_skill_toolset(self.memory)],
+            retries=3,
+        )
+
         emit({"type": "start", "text": "Got it — working on it…"})
-        plan = self.planner.plan(instruction)
-        report = ExecutionReport(instruction=instruction, goal_type=plan.goal.goal_type)
-        report.decisions.append(
-            f"Classified instruction as {plan.goal.goal_type.value} "
-            f"with {plan.planner_source} planner "
-            f"(confidence {plan.goal.confidence:.2f}): {plan.goal.rationale}"
-        )
-        emit(
-            {
-                "type": "plan",
-                "goal_type": plan.goal.goal_type.value,
-                "confidence": plan.goal.confidence,
-                "text": _friendly_goal(plan.goal.goal_type, plan.goal.confidence),
-            }
-        )
-        if plan.planner_error:
-            report.decisions.append(
-                f"LLM planner failed and the agent fell back to heuristic planning: "
-                f"{plan.planner_error}"
+        reply = ""
+        run_kwargs: dict[str, Any] = {"deps": deps}
+        if UsageLimits is not None:
+            run_kwargs["usage_limits"] = UsageLimits(request_limit=self.max_steps)
+        try:
+            # Tools share one OpContext (scratch data flows between calls), so tool
+            # calls MUST run one at a time in order. Force sequential execution even
+            # when the model emits parallel tool calls.
+            with Agent.parallel_tool_call_execution_mode("sequential"):
+                result = agent.run_sync(instruction, **run_kwargs)
+            reply = (result.output or "").strip()
+        except Exception as exc:  # noqa: BLE001 - a tool/loop failure becomes a structured report
+            reply = self._record_loop_failure(report, op_ctx, exc)
+
+        report.goal_type = deps.task_class or "chat"
+        report.metrics["reply"] = reply
+        if not report.steps:
+            # Pure conversational turn: record it so the run has a success step + reply.
+            report.steps.append(
+                StepReport(
+                    index=op_ctx.next_index(),
+                    name="Reply conversationally",
+                    capability="agent.chat",
+                    status=StepStatus.SUCCESS,
+                    inputs={"instruction": instruction},
+                    output={"summary": reply, "reply": reply},
+                    ended_at=datetime.now(timezone.utc),
+                )
             )
-        if plan.uses_memory:
-            report.decisions.append("Learned Notion task schema is already in memory.")
-
-        step = plan.steps[0]
-
-        if step.capability == "agent.explain_unsupported":
-            self._handle_generic(report, step, instruction, emit)
-        else:
-            spec = self._resolve_capability(step, plan.goal.fields, report, emit)
-            if spec is not None:
-                self._execute_capability(spec.recipe, plan.goal.fields, report, emit)
+        if reply:
+            emit({"type": "chat", "text": reply})
 
         report.finish()
         self._persist_learning(report)
@@ -166,184 +172,27 @@ class NotionAgent:
         emit({"type": "done", "run_id": report.run_id})
         return report
 
-    def _resolve_capability(
-        self,
-        step: PlanStep,
-        fields: dict[str, Any],
-        report: ExecutionReport,
-        emit: EventSink,
-    ):
-        existing = self.memory.get_capability(step.capability)
-        if existing is not None and existing.synthesized and existing.recipe:
-            report.reused_capabilities.append(existing.name)
-            report.decisions.append(
-                f"Reused capability `{existing.name}` from memory "
-                f"({len(existing.recipe)} ops); no synthesis needed."
-            )
-            emit(
-                {
-                    "type": "reuse",
-                    "capability": existing.name,
-                    "ops": len(existing.recipe),
-                    "text": (
-                        "I already know how to do this — reusing a skill I taught myself "
-                        f"earlier ({len(existing.recipe)} steps), no rebuilding needed."
-                    ),
-                }
-            )
-            return existing
+    def _record_loop_failure(
+        self, report: ExecutionReport, op_ctx: OpContext, exc: Exception
+    ) -> str:
+        """Turn an exception from the tool loop into a structured failure.
 
-        learned_schema = self.memory.get_constraint("notion", "engineering_task_schema") or {}
-        request = SynthesisRequest(
-            name=step.capability,
-            description=step.description or f"Capability for {report.goal_type.value}",
-            goal_type=report.goal_type.value,
-            target=step.target or "",
-            fields=fields,
-            input_schema=step.input_schema,
-            schema_properties=list(learned_schema),
-        )
-        report.decisions.append(
-            f"No capability `{step.capability}` in memory; synthesizing one from primitives."
-        )
-        emit(
-            {
-                "type": "synthesize",
-                "capability": step.capability,
-                "text": "I don't have a skill for this yet — building one from scratch…",
-            }
-        )
-        try:
-            spec, attempts = self.capabilities.synthesize(request, run_id=report.run_id)
-        except CapabilitySynthesisError as exc:
-            emit(
-                {
-                    "type": "synthesis_failed",
-                    "text": "I tried building a skill for this but couldn't get it working safely.",
-                }
-            )
-            self._report_synthesis_failure(report, step, str(exc))
-            return None
-        report.synthesized_capabilities.append(spec.name)
-        report.synthesis_attempts += attempts
-        report.planner_retries += 1
-        report.memory_updates.append(
-            f"Synthesized and registered capability `{spec.name}` "
-            f"({len(spec.recipe)} ops, {attempts} attempt(s))."
-        )
-        emit(
-            {
-                "type": "synthesized",
-                "capability": spec.name,
-                "ops": len(spec.recipe),
-                "attempts": attempts,
-                "text": (
-                    f"Built a new skill ({len(spec.recipe)} steps) and saved it — "
-                    "next time I'll just reuse it."
-                ),
-            }
-        )
-        return spec
-
-    def _execute_capability(
-        self,
-        recipe: list[dict[str, Any]],
-        fields: dict[str, Any],
-        report: ExecutionReport,
-        emit: EventSink | None = None,
-    ) -> None:
-        ctx = OpContext(
-            notion=self.notion, memory=self.memory, report=report, inputs=fields, on_event=emit
-        )
-        capability = report.synthesized_capabilities[-1:] or report.reused_capabilities[-1:]
-        name = capability[0] if capability else "capability"
-        try:
-            execute_recipe(recipe, ctx)
-            self.memory.record_capability_use(name, True, self.notion.last_latency_ms)
-        except Exception:
-            # The failing op already appended a structured failed step in the report.
-            self.memory.record_capability_use(name, False, self.notion.last_latency_ms)
-
-    def _handle_generic(
-        self,
-        report: ExecutionReport,
-        step: PlanStep,
-        instruction: str,
-        emit: EventSink,
-    ) -> None:
-        # Falls back to the canned unsupported message in heuristic mode or if the chat call fails.
-        llm = self.planner.llm
-        if llm is not None:
-            try:
-                reply = llm.complete_chat(instruction, system=_CHAT_SYSTEM).strip()
-                if not reply:
-                    raise ValueError("LLM returned an empty chat reply")
-            except Exception as exc:  # noqa: BLE001 - fall back to the canned reply
-                report.decisions.append(
-                    f"Chat reply failed; falling back to the canned unsupported message: {exc}"
+        Op-level failures already appended a failed StepReport (with rollback, if
+        any) before raising, so we only add a step when nothing was recorded."""
+        if not any(step.status == StepStatus.FAILED for step in report.steps):
+            report.steps.append(
+                StepReport(
+                    index=op_ctx.next_index(),
+                    name="Agent loop error",
+                    capability="agent.loop",
+                    status=StepStatus.FAILED,
+                    error=str(exc),
+                    recovery_action="Stopped and returned a structured failure report.",
+                    ended_at=datetime.now(timezone.utc),
                 )
-            else:
-                report.steps.append(
-                    StepReport(
-                        index=1,
-                        name="Reply conversationally",
-                        capability=step.capability,
-                        status=StepStatus.SUCCESS,
-                        inputs=step.inputs,
-                        output={"summary": reply, "reply": reply},
-                        ended_at=datetime.now(timezone.utc),
-                    )
-                )
-                report.decisions.append(
-                    "Instruction didn't match a Notion workflow; replied conversationally instead."
-                )
-                emit({"type": "chat", "text": reply})
-                return
-
-        emit({"type": "unsupported", "text": "I'm not sure how to do that one yet."})
-        self._report_unsupported(report, step)
-
-    def _report_unsupported(self, report: ExecutionReport, step: PlanStep) -> None:
-        report.steps.append(
-            StepReport(
-                index=1,
-                name="Explain unsupported instruction",
-                capability=step.capability,
-                status=StepStatus.SUCCESS,
-                inputs=step.inputs,
-                output={
-                    "summary": (
-                        "I don't have a workflow for that yet. I can create a task, "
-                        "build a triage report, or clean up stale tasks — try asking for "
-                        "one of those."
-                    )
-                },
-                ended_at=datetime.now(timezone.utc),
             )
-        )
-        report.decisions.append(
-            "Returned a clear unsupported-instruction result rather than a half-complete action."
-        )
-
-    def _report_synthesis_failure(
-        self, report: ExecutionReport, step: PlanStep, error: str
-    ) -> None:
-        report.validation_failures += 1
-        report.steps.append(
-            StepReport(
-                index=1,
-                name=f"Synthesize capability `{step.capability}`",
-                capability=step.capability,
-                status=StepStatus.FAILED,
-                inputs=step.inputs,
-                error=error,
-                recovery_action=(
-                    "Reported the synthesis failure and the attempted recipes instead of "
-                    "executing a broken capability."
-                ),
-                ended_at=datetime.now(timezone.utc),
-            )
-        )
+        report.decisions.append(f"The tool loop stopped on an error: {exc}")
+        return "I hit a problem partway through and stopped safely with the work recorded."
 
     # ------------------------------------------------------------------ #
     # Demo seed + learning persistence + report files
@@ -379,50 +228,68 @@ class NotionAgent:
         return ids
 
     def _persist_learning(self, report: ExecutionReport) -> None:
-        if report.goal_type in {
-            GoalType.TRIAGE_REPORT,
-            GoalType.CREATE_TASK,
-            GoalType.STALE_BACKLOG_REVIEW,
-        }:
-            key = report.goal_type.value
-            previous = self.memory.get_constraint("agent.strategy", key, {}) or {}
-            run_count = int(previous.get("run_count") or 0) + 1
-            best_api_calls = min(
-                int(previous.get("best_api_calls", report.api_calls) or report.api_calls),
-                report.api_calls,
-            )
-            best_duration_ms = min(
-                float(previous.get("best_duration_ms", report.duration_ms) or report.duration_ms),
-                report.duration_ms,
-            )
-            self.memory.learn_constraint(
-                "agent.strategy",
-                key,
-                {
-                    "run_count": run_count,
-                    "last_api_calls": report.api_calls,
-                    "last_duration_ms": report.duration_ms,
-                    "last_synthesis_attempts": report.synthesis_attempts,
-                    "best_api_calls": best_api_calls,
-                    "best_duration_ms": best_duration_ms,
-                    "best_synthesis_attempts": min(
-                        int(
-                            previous.get("best_synthesis_attempts", report.synthesis_attempts)
-                            or report.synthesis_attempts
-                        ),
-                        report.synthesis_attempts,
+        key = report.goal_type
+        if key in {"chat", "general", "dry-run"}:
+            return
+        previous = self.memory.get_constraint("agent.strategy", key, {}) or {}
+        run_count = int(previous.get("run_count") or 0) + 1
+        best_api_calls = min(
+            int(previous.get("best_api_calls", report.api_calls) or report.api_calls),
+            report.api_calls,
+        )
+        best_duration_ms = min(
+            float(previous.get("best_duration_ms", report.duration_ms) or report.duration_ms),
+            report.duration_ms,
+        )
+        self.memory.learn_constraint(
+            "agent.strategy",
+            key,
+            {
+                "run_count": run_count,
+                "last_api_calls": report.api_calls,
+                "last_duration_ms": report.duration_ms,
+                "last_synthesis_attempts": report.synthesis_attempts,
+                "best_api_calls": best_api_calls,
+                "best_duration_ms": best_duration_ms,
+                "best_synthesis_attempts": min(
+                    int(
+                        previous.get("best_synthesis_attempts", report.synthesis_attempts)
+                        or report.synthesis_attempts
                     ),
-                    "preferred_capabilities": [
-                        step.capability
-                        for step in report.steps
-                        if step.status == StepStatus.SUCCESS
-                    ],
-                },
-                report.run_id,
-            )
+                    report.synthesis_attempts,
+                ),
+                "preferred_capabilities": [
+                    step.capability
+                    for step in report.steps
+                    if step.status == StepStatus.SUCCESS
+                ],
+            },
+            report.run_id,
+        )
 
     def _write_report_files(self, report: ExecutionReport) -> None:
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         base = self.reports_dir / report.run_id
         base.with_suffix(".json").write_text(report.model_dump_json(indent=2), encoding="utf-8")
         base.with_suffix(".md").write_text(report.to_markdown(), encoding="utf-8")
+
+
+def build_agent(settings: Settings, memory: MemoryStore) -> NotionAgent:
+    """Wire up a ready-to-run agent from settings and an open memory store.
+
+    Shared by the CLI and the web server. The model is DeepSeek when
+    ``DEEPSEEK_API_KEY`` is set, otherwise the offline heuristic driver.
+    """
+    settings.require_notion()
+    notion = NotionClient(
+        settings.notion_token or "",
+        notion_version=settings.notion_version,
+        base_url=settings.notion_api_base,
+    )
+    return NotionAgent(
+        memory=memory,
+        notion=notion,
+        reports_dir=settings.reports_dir,
+        model=build_agent_model(settings),
+        max_steps=settings.agent_max_steps,
+    )

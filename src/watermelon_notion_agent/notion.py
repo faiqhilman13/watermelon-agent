@@ -102,9 +102,6 @@ class NotionClient:
             "PATCH", f"/pages/{page_id}", json=payloads.update_task_payload(properties)
         )
 
-    def append_blocks(self, block_id: str, children: list[dict[str, Any]]) -> dict[str, Any]:
-        return self.request("PATCH", f"/blocks/{block_id}/children", json={"children": children})
-
 
 def extract_initial_data_source_id(database: dict[str, Any]) -> str | None:
     data_sources = database.get("data_sources") or database.get("dataSources") or []

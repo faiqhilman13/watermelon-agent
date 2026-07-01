@@ -19,12 +19,14 @@ class Settings(BaseModel):
         default_factory=lambda: PROJECT_ROOT / "data" / "agent_memory.sqlite3"
     )
     reports_dir: Path = Field(default_factory=lambda: PROJECT_ROOT / "reports")
-    llm_provider: str = "heuristic"
+    llm_provider: str = "deepseek"
     llm_model: str | None = None
+    deepseek_api_key: str | None = None
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None
     openrouter_api_key: str | None = None
     synthesis_max_attempts: int = 3
+    agent_max_steps: int = 12
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> "Settings":
@@ -38,12 +40,14 @@ class Settings(BaseModel):
                 os.getenv("AGENT_DB_PATH", str(PROJECT_ROOT / "data" / "agent_memory.sqlite3"))
             ),
             reports_dir=Path(os.getenv("REPORTS_DIR", str(PROJECT_ROOT / "reports"))),
-            llm_provider=os.getenv("LLM_PROVIDER", "heuristic"),
+            llm_provider=os.getenv("LLM_PROVIDER", "deepseek"),
             llm_model=os.getenv("LLM_MODEL"),
+            deepseek_api_key=os.getenv("DEEPSEEK_API_KEY"),
             openai_api_key=os.getenv("OPENAI_API_KEY"),
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY"),
             openrouter_api_key=os.getenv("OPENROUTER_API_KEY"),
             synthesis_max_attempts=int(os.getenv("SYNTHESIS_MAX_ATTEMPTS", "3")),
+            agent_max_steps=int(os.getenv("AGENT_MAX_STEPS", "12")),
         )
 
     def require_notion(self) -> None:

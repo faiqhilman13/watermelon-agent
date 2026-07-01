@@ -1,24 +1,30 @@
 # Watermelon Notion Agent
 
-Autonomous Platform Agent for the Watermelon Software recruitment assignment. It runs against a real Notion sandbox, keeps persistent structured memory, synthesizes reusable capabilities at runtime, and reports measurable learning across repeated instructions.
+Autonomous Platform Agent for the Watermelon Software recruitment assignment. It runs a **PydanticAI + DeepSeek tool loop** against a real Notion sandbox: the model calls Notion tools, decides its own steps, and **authors new reusable skills at runtime** when a task recurs. It keeps persistent structured memory and reports measurable learning across repeated instructions.
 
 ## What It Builds
 
 - A Notion engineering-task sandbox with an `Engineering Tasks` data source and `Triage Reports` area.
 - A CLI command: `notion-agent run "..."`.
-- SQLite execution memory and capability memory.
-- Runtime capability synthesis: domain capabilities (task creation, weekly triage
-  report, stale-task bulk update) are **composed at runtime from primitive ops**,
-  dry-run tested, registered, and reused — not hard-coded.
-- LLM-backed structured planning when `LLM_PROVIDER=openrouter|openai|anthropic`,
-  with deterministic keyword planning as a reliability fallback.
+- SQLite execution memory and capability (skill) memory.
+- **An autonomous tool loop (PydanticAI):** the LLM calls base Notion tools —
+  create task, query, filter, group, write report, bulk-update — and composes them
+  freely to satisfy a request. There is no fixed goal taxonomy.
+- **Self-authored skills:** when a multi-step pattern recurs, the agent calls
+  `create_skill` to freeze a sequence of primitive ops into a skill that is
+  validated, dry-run tested, persisted, and exposed as a `skill__<name>` tool on
+  later runs — reused in one call instead of being re-derived.
+- **DeepSeek drives the loop** (direct `DEEPSEEK_API_KEY`, or via OpenRouter /
+  any OpenAI-compatible endpoint). With no key, a deterministic offline driver runs
+  the *same* loop so the app and tests work end-to-end without a network call.
 - Rollback for partial bulk-update failures: successful earlier updates are
   reverted and the rollback outcome is included in the report.
 - Structured JSON and Markdown execution reports after every run.
 
-The agent knows only generic primitive ops (`recipes.OP_CATALOG`). Everything
-domain-specific is a synthesized recipe run by one generic interpreter
-(`recipes.execute_recipe`). See [ARCHITECTURE.md](ARCHITECTURE.md).
+The agent's fixed vocabulary is the generic primitive ops (`recipes.OP_CATALOG`)
+and the base tools that wrap them. Everything domain-specific is either the LLM
+composing tools in the loop or a self-authored skill — a recipe run by one generic
+interpreter (`recipes.execute_recipe`). See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Architecture Diagram
 
@@ -41,20 +47,26 @@ NOTION_TOKEN=secret_xxx
 NOTION_PARENT_PAGE_ID=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
-## Capability Synthesis: LLM vs heuristic
+## How skills get authored
 
-A synthesizer proposes a recipe; the registry validates, dry-run tests, registers,
-and reuses it. Two interchangeable synthesizers implement the same contract:
+When a multi-step task recurs, the agent calls `create_skill(name, description,
+recipe)`. The registry validates the recipe (structure, data dependencies, and a
+side-effect-free dry-run) and, only if it passes, stores it — then it is callable
+as `skill__<name>` on the next run. Invalid recipes are handed back to the model
+(via `ModelRetry`) to fix and try again.
 
-- **LLM (the real path)** — set `LLM_PROVIDER=openrouter` (or `openai`/`anthropic`)
-  plus the matching API key. The model is handed the primitive-op catalog and the
-  learned schema and returns a recipe; invalid recipes are fed back for repair.
-  This repo is configured for OpenRouter with `LLM_MODEL=deepseek/deepseek-v4-flash`
-  (`OPENROUTER_API_KEY` in `.env`).
-- **Heuristic (offline)** — `LLM_PROVIDER=heuristic` composes the recipe
-  deterministically with no API key, so the system and test suite run without one.
+- **Live** — DeepSeek proposes the recipe. Configure either `DEEPSEEK_API_KEY`
+  (direct) or `LLM_PROVIDER=openrouter` + `OPENROUTER_API_KEY` with
+  `LLM_MODEL=deepseek/deepseek-v4-flash`.
+- **Offline** — with no key, a deterministic PydanticAI `FunctionModel` driver
+  orchestrates the base tools so the app runs without a network call; skill
+  authoring and reuse are exercised by the test suite (`tests/test_agent.py`).
 
-Both paths go through the identical validate → dry-run → register → reuse pipeline.
+> Note: the `deepseek-chat` alias sunsets 2026-07-24 → switch `LLM_MODEL` to
+> `deepseek-v4-flash` after that; watch pydantic-ai issue #5193 for tool-call support.
+
+Both live and offline paths run the identical validate → dry-run → register → reuse
+pipeline through one interpreter.
 
 ## Run
 
@@ -70,9 +82,9 @@ notion-agent reports compare triage_report
 notion-agent capabilities list
 ```
 
-Re-running an instruction reuses the synthesized recipe (synthesis attempts drop
-to 0) and skips the cached schema fetch (create-task drops from 2 to 1 Notion API
-calls). See [DEMO.md](DEMO.md) for the before/after walkthrough.
+Once the agent has authored a skill for a workflow, re-running it reuses the saved
+skill (no re-synthesis) and skips the cached schema fetch, so the repeat run makes
+strictly fewer Notion API calls. See [DEMO.md](DEMO.md) for the walkthrough.
 
 Generated execution reports are written to `reports/<run_id>.json` and `reports/<run_id>.md`.
 
@@ -141,14 +153,16 @@ Kept deliberately small; every dependency is justified per the brief:
 
 - **httpx** — direct Notion REST calls and LLM calls. Chosen over an SDK so the
   newer Notion data-source API shape and every request are explicit in the code.
-- **pydantic** — typed models for plans, reports, and capability specs, with
-  free JSON (de)serialization into SQLite and report files.
+- **pydantic-ai** — drives the agent tool loop (model-agnostic; DeepSeek via its
+  OpenAI-compatible API). It owns only the loop, tool schemas, and retries; the
+  base tools, skill registrar, validator, and op interpreter are our own so the
+  skill-authoring path stays fully visible rather than hidden behind a framework.
+- **pydantic** — typed models for execution reports and skill specs, with free
+  JSON (de)serialization into SQLite and report files.
 - **typer** + **rich** — CLI surface and readable tables/JSON for the demo.
 - **python-dotenv** — load `.env` for credentials.
-- Standard library only for memory (`sqlite3`), the dashboard (`http.server`),
-  and the recipe interpreter. No agent framework: the planner, synthesizer,
-  validator, and interpreter are small and explicit so the synthesis path is
-  fully visible rather than hidden behind a framework.
+- Standard library for memory (`sqlite3`), the dashboard (`http.server`), and the
+  recipe interpreter.
 
 ## Current Notion API Assumptions
 

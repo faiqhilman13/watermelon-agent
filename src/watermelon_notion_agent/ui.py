@@ -10,12 +10,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .agent import NotionAgent
+from .agent import NotionAgent, build_agent
 from .config import Settings
-from .llm import build_llm_provider
 from .memory import MemoryStore
-from .notion import NotionClient
-from .synthesis import build_synthesizer
 
 
 UI_DIR = Path(__file__).resolve().parent / "web"
@@ -104,10 +101,11 @@ def build_dashboard_state(settings: Settings, *, run_limit: int = 12) -> dict[st
         attempts = memory.recent_capability_attempts(20)
         constraints = memory.list_constraints()
         latest_report = memory.latest_report()
+        # Metric classes are whatever the agent has actually run (base workflows and
+        # reused skills), not a fixed list -- the taxonomy is no longer hard-coded.
         metrics = {
-            "create_task": memory.metrics_for("create_task", 12),
-            "triage_report": memory.metrics_for("triage_report", 12),
-            "stale_backlog_review": memory.metrics_for("stale_backlog_review", 12),
+            task_class: memory.metrics_for(task_class, 12)
+            for task_class in memory.distinct_task_classes(12)
         }
         return {
             "configured": {
@@ -151,26 +149,6 @@ def _read_json(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
     return json.loads(handler.rfile.read(length).decode("utf-8"))
 
 
-def _make_agent(settings: Settings, memory: MemoryStore) -> NotionAgent:
-    settings.require_notion()
-    notion = NotionClient(
-        settings.notion_token or "",
-        notion_version=settings.notion_version,
-        base_url=settings.notion_api_base,
-    )
-    planner_llm = None
-    if settings.llm_provider.lower() not in {"heuristic", "none", "local"}:
-        planner_llm = build_llm_provider(settings)
-    return NotionAgent(
-        memory=memory,
-        notion=notion,
-        reports_dir=settings.reports_dir,
-        synthesizer=build_synthesizer(settings),
-        planner_llm=planner_llm,
-        synthesis_max_attempts=settings.synthesis_max_attempts,
-    )
-
-
 class DashboardHandler(BaseHTTPRequestHandler):
     settings: Settings
 
@@ -212,9 +190,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/run/stream":
             self._handle_run_stream()
             return
-        if parsed.path == "/api/run":
-            self._handle_run()
-            return
         if parsed.path == "/api/bootstrap":
             self._handle_bootstrap()
             return
@@ -238,7 +213,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             memory = MemoryStore(self.settings.memory_db_path)
             agent: NotionAgent | None = None
             try:
-                agent = _make_agent(self.settings, memory)
+                agent = build_agent(self.settings, memory)
                 report = agent.run(instruction, on_event=lambda ev: events.put(("event", ev)))
                 events.put(("done", report.model_dump(mode="json")))
             except Exception as exc:  # noqa: BLE001 - surfaced to the client as an error frame
@@ -293,31 +268,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         self._send_json({"ok": True, "report": report})
 
-    def _handle_run(self) -> None:
-        payload = _read_json(self)
-        instruction = str(payload.get("instruction") or "").strip()
-        if not instruction:
-            self._send_error(HTTPStatus.BAD_REQUEST, "Instruction is required")
-            return
-        memory = MemoryStore(self.settings.memory_db_path)
-        agent: NotionAgent | None = None
-        try:
-            agent = _make_agent(self.settings, memory)
-            report = agent.run(instruction)
-            self._send_json({"ok": True, "report": report.model_dump(mode="json")})
-        except Exception as exc:
-            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-        finally:
-            if agent:
-                agent.notion.close()
-            memory.close()
-
     def _handle_bootstrap(self) -> None:
         payload = _read_json(self)
         memory = MemoryStore(self.settings.memory_db_path)
         agent: NotionAgent | None = None
         try:
-            agent = _make_agent(self.settings, memory)
+            agent = build_agent(self.settings, memory)
             result = agent.bootstrap(
                 self.settings.notion_parent_page_id or "",
                 seed_demo_data=bool(payload.get("seedDemoData")),
